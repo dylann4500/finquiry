@@ -1,0 +1,7 @@
+{
+  "name": "research",
+  "version": "0.1.0",
+  "description": "A harness for long-horizon research with Claude Code: a problem queue, an append-only attempts log and an evidence ledger in git; researcher, referee, Lean-prover and literature agents; hooks that enforce hard rules and check Lean and LaTeX before an agent may finish; local semantic search; unattended researcher-referee loops.",
+  "author": {"name": "research-harness contributors"},
+  "keywords": ["research", "mathematics", "lean", "formal-verification", "latex", "agents", "referee"]
+}

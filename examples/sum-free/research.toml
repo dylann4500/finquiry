@@ -1,0 +1,13 @@
+# Example project for the research harness: two small combinatorics problems with known answers, so a
+# first run of the researcher -> referee cycle can be checked against the literature. No Lean, no papers.
+
+[project]
+name = "sum-free sets (example)"
+root = "."
+
+[rules]
+private_terms = []
+notes = ["This is a teaching example: keep runs small (n <= 40 for brute force)."]
+
+[search]
+include = ["**/*.md"]

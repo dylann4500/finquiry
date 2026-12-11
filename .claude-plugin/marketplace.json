@@ -1,0 +1,11 @@
+{
+  "name": "research-harness",
+  "owner": {"name": "research-harness contributors"},
+  "plugins": [
+    {
+      "name": "research",
+      "source": "./",
+      "description": "Long-horizon research harness for Claude Code: queue, attempts log, evidence ledger, referee agents, Lean and LaTeX checks, local semantic search."
+    }
+  ]
+}
