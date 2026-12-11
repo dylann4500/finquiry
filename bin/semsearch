@@ -1,0 +1,613 @@
+#!/usr/bin/env -S uv run --quiet --offline --script
+# /// script
+# requires-python = ">=3.11,<3.14"
+# dependencies = ["sentence-transformers==5.1.1", "torch==2.8.0", "numpy>=1.26"]
+# ///
+"""semsearch: meaning-based search over the research text, entirely on this machine.
+
+    semsearch "query" [-k 10] [--paths GLOB ...] [--json] [--alpha 0.7] [--no-update] [--root DIR]
+    semsearch index [--full]          build or update the index (incremental by file hash)
+    semsearch mcp                     a stdio MCP server with one tool, `semsearch`
+    uv run --script bin/semsearch setup    ONCE, online: installs the Python packages and
+                                           downloads the embedding model
+    semsearch selftest-net            shows that every network call from the process is refused
+
+Indexes the research root R of the project (research.toml, found from the working directory, or
+from $CLAUDE_PROJECT_DIR for the MCP server): every file matching [search].include (default
+**/*.md and **/*.tex: papers, RESULTS/REFEREE files, ATTEMPTS, LEDGER, QUEUE, library notes ...)
+and not matching [search].exclude, skipping hidden folders, caches and build folders. Without a
+research.toml it indexes the folder given by --root (or the working directory). Files are cut at
+headings, theorem and proof environments and paragraphs into chunks of about 1200 characters, each
+kept with its path and line range; the heading path is embedded with the chunk. A query is scored by
+alpha * cosine similarity (BAAI/bge-base-en-v1.5 through sentence-transformers, on the Apple GPU) plus
+(1 - alpha) * BM25 (normalised by the best BM25 score of that query). Then names are followed: when one
+of the top hits is about a named result (Theorem F, Lemma 2.1, Construction A ...), in its heading or in
+the line that best matches the query, the section that defines that result in the same folder (a
+RESULTS.md next to its REFEREE.md, say) is added just below it, marked "linked". A referee report
+often names an argument ("the parity argument") that the proof itself never names.
+
+Privacy: after `setup`, nothing leaves the machine. The script runs uv with --offline, sets the
+Hugging Face libraries offline, loads the model with local_files_only, and blocks every network
+connection inside its own process (a socket guard installed before anything is imported), so a query
+that tried to reach the network would fail instead of sending text. Index: R/.research/cache/semsearch/
+(gitignored by research-init). Model: ~/.cache/research-harness/semsearch-models (shared by all
+projects; $SEMSEARCH_MODELS overrides).
+Exit codes: 0 ok, 1 no results or setup missing, 2 usage error.
+"""
+from __future__ import annotations
+
+import os
+import socket
+import sys
+
+# --- 1. no network after setup: guard the process before importing anything that could connect ----
+NET_ALLOWED = len(sys.argv) > 1 and sys.argv[1] == "setup"
+if not NET_ALLOWED:
+    os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
+                      DO_NOT_TRACK="1", HF_DATASETS_OFFLINE="1")
+
+    class NetworkBlocked(OSError):
+        pass
+
+    def _blocked(*a, **k):
+        raise NetworkBlocked("semsearch: network access is disabled (only `semsearch setup` may download)")
+
+    _orig_connect = socket.socket.connect
+
+    def _guard_connect(self, address):
+        if self.family == getattr(socket, "AF_UNIX", None):
+            return _orig_connect(self, address)
+        _blocked()
+
+    socket.socket.connect = _guard_connect          # type: ignore[assignment]
+    socket.socket.connect_ex = lambda self, a: _blocked()  # type: ignore[assignment]
+    socket.create_connection = _blocked              # type: ignore[assignment]
+    socket.getaddrinfo = _blocked                    # type: ignore[assignment]
+
+import argparse  # noqa: E402
+import fnmatch  # noqa: E402
+import hashlib  # noqa: E402
+import json  # noqa: E402
+import math  # noqa: E402
+import pathlib  # noqa: E402
+import re  # noqa: E402
+import subprocess  # noqa: E402
+import time  # noqa: E402
+from collections import Counter, defaultdict  # noqa: E402
+
+TOOLS = pathlib.Path(__file__).resolve().parent
+MODEL = os.environ.get("SEMSEARCH_MODEL", "BAAI/bge-base-en-v1.5")
+QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+MODEL_DIR = pathlib.Path(os.environ.get("SEMSEARCH_MODELS", pathlib.Path.home() / ".cache" / "research-harness" /
+                                        "semsearch-models"))
+sys.path.insert(0, str(TOOLS.parent / "lib"))
+from rh.config import ConfigError, load as load_config  # noqa: E402
+SKIP_DIRS = {".lake", ".cache", "build", "node_modules", ".git", "__pycache__", ".venv"}
+MAX_CHARS = 1200
+INDEX_VERSION = 3
+
+
+DEFAULT_INCLUDE = ["**/*.md", "**/*.tex"]
+
+
+class Corpus:
+    """Where to index: the research root, what to include and exclude, where the index lives."""
+
+    def __init__(self, root: pathlib.Path, include=None, exclude=None, index_dir=None):
+        self.root = root
+        self.include = list(include or DEFAULT_INCLUDE)
+        self.exclude = list(exclude or [])
+        self.index_dir = index_dir or root / ".research" / "cache" / "semsearch"
+
+
+def research_root(explicit: str | None = None) -> Corpus:
+    """The project's corpus: research.toml found from --root (or the working directory, or for the MCP
+    server $CLAUDE_PROJECT_DIR); without one, the folder itself with the default globs."""
+    if os.environ.get("SEMSEARCH_ROOT") and not explicit:
+        explicit = os.environ["SEMSEARCH_ROOT"]
+    starts = [explicit] if explicit else [os.getcwd(), os.environ.get("CLAUDE_PROJECT_DIR")]
+    for start in [s for s in starts if s]:
+        try:
+            cfg = load_config(start)
+        except ConfigError as e:
+            raise RuntimeError(f"semsearch: {e}") from None
+        if cfg.file is not None:
+            return Corpus(cfg.root, cfg.search["include"], cfg.search["exclude"], cfg.cache_dir("semsearch"))
+    return Corpus(pathlib.Path(explicit or os.getcwd()).resolve())
+
+
+def glob_match(rel: str, pat: str) -> bool:
+    """fnmatch where a leading **/ also matches at the top level (README.md matches **/*.md)."""
+    if fnmatch.fnmatch(rel, pat):
+        return True
+    return pat.startswith("**/") and fnmatch.fnmatch(rel, pat[3:])
+
+
+# ------------------------------------------------------------------------------------- chunking
+
+HEAD_MD = re.compile(r"^(#{1,6})\s+(.*)")
+HEAD_TEX = re.compile(r"\\(section|subsection|subsubsection|paragraph)\*?\{(.*?)\}")
+ENV_TEX = re.compile(r"\\begin\{(theorem|lemma|proposition|corollary|definition|remark|example|conjecture|proof|"
+                     r"thm[A-E])\}")
+
+
+def chunk_file(text: str, kind: str) -> list[dict]:
+    """[{start, end, heading, text}] with 1-based inclusive line ranges."""
+    lines = text.splitlines()
+    chunks: list[dict] = []
+    heads: list[str] = []
+    cur: list[str] = []
+    cur_start = 1
+
+    def flush(end_line: int):
+        nonlocal cur, cur_start
+        body = "\n".join(cur).strip()
+        if body:
+            chunks.append({"start": cur_start, "end": end_line, "heading": " > ".join(h for h in heads if h),
+                           "text": body})
+        cur = []
+
+    for i, line in enumerate(lines, 1):
+        boundary = False
+        if kind == "md":
+            m = HEAD_MD.match(line)
+            if m:
+                flush(i - 1)
+                level = len(m.group(1))
+                heads[:] = heads[:level - 1] + [""] * max(0, level - 1 - len(heads)) + [m.group(2).strip()]
+                cur_start = i
+                cur.append(line)
+                continue
+        else:
+            m = HEAD_TEX.search(line)
+            if m:
+                flush(i - 1)
+                level = ["section", "subsection", "subsubsection", "paragraph"].index(m.group(1)) + 1
+                heads[:] = heads[:level - 1] + [""] * max(0, level - 1 - len(heads)) + [m.group(2).strip()]
+                cur_start = i
+                cur.append(line)
+                continue
+            if ENV_TEX.search(line):
+                boundary = True
+        if boundary and cur:
+            flush(i - 1)
+            cur_start = i
+        if not line.strip():
+            # paragraph break: cut if the chunk is already long enough
+            if sum(len(x) + 1 for x in cur) >= MAX_CHARS * 0.6:
+                flush(i - 1)
+                cur_start = i + 1
+                continue
+        if not cur:
+            cur_start = i
+        cur.append(line)
+        if sum(len(x) + 1 for x in cur) >= MAX_CHARS * 1.6:
+            flush(i)
+            cur_start = i + 1
+    flush(len(lines))
+    return chunks
+
+
+def embed_text(rel: str, ch: dict) -> str:
+    t = ch["text"]
+    t = re.sub(r"\\(label|ref|eqref|cite)\{[^}]*\}", " ", t)
+    t = re.sub(r"\\(begin|end)\{[^}]*\}", " ", t)
+    t = t.replace("~", " ").replace("$", " ")
+    head = f"{rel} | {ch['heading']}" if ch["heading"] else rel
+    return f"{head}\n{t}"[:2000]
+
+
+TOKEN = re.compile(r"[a-z][a-z0-9]+|\d+(?:\.\d+)*")
+STOP = set("the a an of and or to in is it for on with by as at be this that are was from which its not we our "
+           "if then than when there their these those has have had can may one two each all any into".split())
+
+
+def tokens(text: str) -> list[str]:
+    return [t for t in TOKEN.findall(text.lower()) if t not in STOP]
+
+
+# ---------------------------------------------------------------------------------------- index
+
+class Index:
+    def __init__(self, corpus: "Corpus"):
+        self.corpus = corpus
+        self.root = root = corpus.root
+        self.dir = pathlib.Path(os.environ["SEMSEARCH_INDEX_DIR"]) if os.environ.get("SEMSEARCH_INDEX_DIR") \
+            else corpus.index_dir
+        self.meta_path = self.dir / "index.json"
+        self.vec_path = self.dir / "vectors.npy"
+        self.files: dict[str, dict] = {}
+        self.chunks: list[dict] = []
+        self.vectors = None
+        self.load()
+
+    def load(self):
+        import numpy as np
+        try:
+            meta = json.loads(self.meta_path.read_text())
+            if meta.get("version") != INDEX_VERSION or meta.get("model") != MODEL:
+                return
+            self.files, self.chunks = meta["files"], meta["chunks"]
+            self.vectors = np.load(self.vec_path)
+            if len(self.vectors) != len(self.chunks):
+                self.files, self.chunks, self.vectors = {}, [], None
+        except (OSError, ValueError, KeyError):
+            pass
+
+    def sources(self) -> dict[str, pathlib.Path]:
+        out = {}
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+            for f in filenames:
+                if not f.endswith((".md", ".tex", ".txt", ".lean", ".py")):
+                    continue
+                p = pathlib.Path(dirpath) / f
+                rel = str(p.relative_to(self.root))
+                if any(glob_match(rel, g) for g in self.corpus.include) and \
+                        not any(glob_match(rel, g) for g in self.corpus.exclude):
+                    out[rel] = p
+        return out
+
+    def update(self, model_factory, full: bool = False, quiet: bool = False) -> dict:
+        import numpy as np
+        t0 = time.time()
+        srcs = self.sources()
+        hashes = {rel: hashlib.sha256(p.read_bytes()).hexdigest()[:24] for rel, p in srcs.items()}
+        keep = {rel for rel, h in hashes.items() if not full and self.files.get(rel, {}).get("sha") == h}
+        changed = sorted(set(hashes) - keep)
+        removed = sorted(set(self.files) - set(hashes))
+        if not changed and not removed and self.vectors is not None:
+            return {"files": len(hashes), "changed": 0, "removed": 0, "chunks": len(self.chunks),
+                    "seconds": round(time.time() - t0, 2)}
+        old_rows = defaultdict(list)
+        for i, ch in enumerate(self.chunks):
+            old_rows[ch["path"]].append(i)
+        new_chunks, new_vecs = [], []
+        for rel in sorted(keep):
+            for i in old_rows.get(rel, []):
+                new_chunks.append(self.chunks[i])
+                new_vecs.append(self.vectors[i])
+        to_embed, texts = [], []
+        for rel in changed:
+            text = srcs[rel].read_text(errors="replace")
+            for ch in chunk_file(text, "tex" if rel.endswith(".tex") else "md"):
+                c = {"path": rel, "start": ch["start"], "end": ch["end"], "heading": ch["heading"],
+                     "text": ch["text"][:4000], "tokens": tokens(ch["heading"] + " " + rel + " " + ch["text"])}
+                to_embed.append(c)
+                texts.append(embed_text(rel, ch))
+        if texts:
+            model = model_factory()
+            vecs = model.embed(texts)
+            vecs /= np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-12
+            new_chunks += to_embed
+            new_vecs += list(vecs)
+        self.chunks = new_chunks
+        self.vectors = np.array(new_vecs, dtype=np.float32) if new_vecs else np.zeros((0, 768), np.float32)
+        self.files = {rel: {"sha": hashes[rel]} for rel in hashes}
+        self.dir.mkdir(parents=True, exist_ok=True)
+        np.save(self.vec_path, self.vectors)
+        tmp = self.meta_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"version": INDEX_VERSION, "model": MODEL, "files": self.files,
+                                   "chunks": self.chunks}))
+        os.replace(tmp, self.meta_path)
+        stats = {"files": len(hashes), "changed": len(changed), "removed": len(removed), "chunks": len(self.chunks),
+                 "embedded": len(texts), "seconds": round(time.time() - t0, 2)}
+        if not quiet:
+            print(f"semsearch: indexed {stats['files']} files ({stats['changed']} new or changed, "
+                  f"{stats['removed']} removed), {stats['chunks']} chunks, {stats['seconds']} s", file=sys.stderr)
+        return stats
+
+
+def glob_rx(pattern: str) -> re.Pattern:
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out += "(?:.*/)?"
+            i += 3
+        elif pattern.startswith("**", i):
+            out += ".*"
+            i += 2
+        elif pattern[i] == "*":
+            out += "[^/]*"
+            i += 1
+        elif pattern[i] == "?":
+            out += "[^/]"
+            i += 1
+        else:
+            out += re.escape(pattern[i])
+            i += 1
+    return re.compile(out + "$")
+
+
+ENTITY = re.compile(r"\b(Theorem|Lemma|Proposition|Corollary|Construction|Conjecture|Definition|Remark|Claim|"
+                    r"Problem)\s+([A-Z](?:'|′)?(?![A-Za-z0-9])|\d+(?:\.\d+)*[a-z]?(?![\w.]))")
+
+
+def entities(text: str) -> set[str]:
+    return {f"{k.lower()} {n.replace('′', "'")}" for k, n in ENTITY.findall(text)}
+
+
+def linked_hits(index: Index, base, order, query: str, top: int = 5) -> dict[int, tuple[float, int]]:
+    """Defining sections of the named results the top hits are about: {chunk: (score, via chunk)}."""
+    qt = set(tokens(query))
+    heads = [c["heading"].split(" > ") if c["heading"] else [] for c in index.chunks]
+    out: dict[int, tuple[float, int]] = {}
+    for m in order[:top]:
+        cm = index.chunks[m]
+        names = entities(heads[m][-1]) if heads[m] else set()
+        best, best_n = "", 0
+        for line in cm["text"].splitlines():
+            n = len(qt & set(tokens(line)))
+            if n > best_n:
+                best, best_n = line, n
+        names |= entities(best)
+        folder = cm["path"].rsplit("/", 1)[0] if "/" in cm["path"] else ""
+        for e in names:
+            defs = []
+            for i, c in enumerate(index.chunks):
+                if i == m or (c["path"].rsplit("/", 1)[0] if "/" in c["path"] else "") != folder:
+                    continue
+                if c["path"] == cm["path"] and heads[i][:1] == heads[m][:1]:
+                    continue
+                if any(e in entities(h) and not entities(h) - {e} - {x + "'" for x in [e]} for h in heads[i]) or \
+                        re.match(r"\s*\*\*" + re.escape(e), c["text"], re.I):
+                    defs.append(i)
+            if defs:
+                d = max(defs, key=lambda i: base[i])
+                score = 0.97 * float(base[m])
+                if d not in out or out[d][0] < score:
+                    out[d] = (score, m)
+    return out
+
+
+def search(index: Index, model_factory, query: str, k: int = 10, paths: list[str] | None = None,
+           alpha: float = 0.7, link: bool = True) -> list[dict]:
+    import numpy as np
+    if not index.chunks:
+        return []
+    mask = np.ones(len(index.chunks), dtype=bool)
+    if paths:
+        rxs = [glob_rx(p) for p in paths]
+        mask = np.array([any(rx.match(c["path"]) for rx in rxs) for c in index.chunks])
+        if not mask.any():
+            return []
+    model = model_factory()
+    q = model.query_embed(query)
+    q /= np.linalg.norm(q) + 1e-12
+    cos = index.vectors @ q
+    # BM25 over the chunks
+    qt = tokens(query)
+    n = len(index.chunks)
+    df = Counter()
+    lens = np.array([len(c["tokens"]) for c in index.chunks], dtype=np.float32)
+    avg = float(lens.mean()) if n else 1.0
+    tf_rows = []
+    for c in index.chunks:
+        cnt = Counter(c["tokens"])
+        tf_rows.append({t: cnt[t] for t in qt if t in cnt})
+        for t in set(qt) & cnt.keys():
+            df[t] += 1
+    bm = np.zeros(n, dtype=np.float32)
+    k1, b = 1.4, 0.75
+    for t in set(qt):
+        if not df[t]:
+            continue
+        idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5))
+        for i, row in enumerate(tf_rows):
+            f = row.get(t)
+            if f:
+                bm[i] += idf * f * (k1 + 1) / (f + k1 * (1 - b + b * lens[i] / avg))
+    bm_max = float(bm[mask].max()) if mask.any() else 0.0
+    bmn = bm / bm_max if bm_max > 0 else bm
+    score = alpha * cos + (1 - alpha) * bmn
+    score[~mask] = -1e9
+    order = list(np.argsort(-score))
+    via = {}
+    if link:
+        for d, (sc, m) in linked_hits(index, score, order, query).items():
+            if mask[d] and sc > score[d]:
+                score[d], via[d] = sc, m
+        order = list(np.argsort(-score))
+    out = []
+    for i in order[:k]:
+        if score[i] <= -1e8:
+            break
+        c = index.chunks[i]
+        r = {"path": c["path"], "lines": f"{c['start']}-{c['end']}", "score": round(float(score[i]), 4),
+             "cosine": round(float(cos[i]), 4), "bm25": round(float(bmn[i]), 4), "heading": c["heading"],
+             "snippet": snippet(c["text"], qt)}
+        if i in via:
+            v = index.chunks[via[i]]
+            r["linked_from"] = f"{v['path']}:{v['start']}-{v['end']}"
+        out.append(r)
+    return out
+
+
+def snippet(text: str, qt: list[str], width: int = 260) -> str:
+    flat = re.sub(r"\s+", " ", text).strip()
+    low = flat.lower()
+    pos = min([low.find(t) for t in qt if low.find(t) >= 0] or [0])
+    start = max(0, pos - 60)
+    return ("..." if start else "") + flat[start:start + width] + ("..." if start + width < len(flat) else "")
+
+
+class Embedder:
+    """bge-base through sentence-transformers, on the Apple GPU (MPS) when there is one, else the CPU."""
+
+    def __init__(self, local_only: bool = True):
+        import numpy as np
+        import torch
+        from sentence_transformers import SentenceTransformer
+        self.np = np
+        self.device = "mps" if torch.backends.mps.is_available() else "cpu"
+        self.m = SentenceTransformer(MODEL, device=self.device, cache_folder=str(MODEL_DIR),
+                                     local_files_only=local_only)
+        self.m.max_seq_length = 512
+
+    def embed(self, texts: list[str]):
+        np = self.np
+        order = sorted(range(len(texts)), key=lambda i: len(texts[i]))   # less padding per batch
+        e = self.m.encode([texts[i] for i in order], batch_size=64, normalize_embeddings=True,
+                          convert_to_numpy=True, show_progress_bar=False)
+        out = np.zeros_like(e, dtype=np.float32)
+        out[order] = e
+        return out
+
+    def query_embed(self, q: str):
+        return self.m.encode([QUERY_PREFIX + q], normalize_embeddings=True, convert_to_numpy=True,
+                             show_progress_bar=False)[0].astype("float32")
+
+
+def model_factory_for(local_only: bool = True):
+    cache = {}
+
+    def make():
+        if "m" not in cache:
+            if not (MODEL_DIR.exists() and any(MODEL_DIR.iterdir())):
+                print("semsearch: the embedding model is not downloaded yet; run once, online:\n"
+                      f"  uv run --script {TOOLS / 'semsearch'} setup", file=sys.stderr)
+                sys.exit(1)
+            cache["m"] = Embedder(local_only)
+        return cache["m"]
+    return make
+
+
+def print_results(res: list[dict], as_json: bool):
+    if as_json:
+        print(json.dumps(res, indent=1))
+        return
+    for r in res:
+        head = f"  [{r['heading']}]" if r["heading"] else ""
+        link = f"  linked: named in {r['linked_from']}" if r.get("linked_from") else ""
+        print(f"{r['path']}:{r['lines']}  score {r['score']:.3f} (cos {r['cosine']:.3f}, bm25 {r['bm25']:.2f}){head}{link}")
+        print(f"    {r['snippet']}")
+
+
+# ------------------------------------------------------------------------------------------ MCP
+
+TOOL_DEF = {
+    "name": "semsearch",
+    "description": ("Meaning-based search (local embeddings + BM25, nothing leaves the machine) over every .md and "
+                    ".tex file of the research folder: papers, RESULTS/REFEREE files, ATTEMPTS, LEDGER, QUEUE, "
+                    "library notes. Returns path:line-range, score and a snippet. Use it before attacking a problem "
+                    "to find related past attempts and dead ends (paths such as ATTEMPTS.md, **/RESULTS.md, "
+                    "**/REFEREE*.md)."),
+    "inputSchema": {"type": "object", "properties": {
+        "query": {"type": "string", "description": "what to look for, in words"},
+        "k": {"type": "integer", "description": "number of results (default 10)", "default": 10},
+        "paths": {"type": "array", "items": {"type": "string"},
+                  "description": "optional globs relative to the research root, e.g. **/RESULTS.md"},
+        "root": {"type": "string", "description": "optional research folder (default: the session's worktree)"}},
+        "required": ["query"]},
+}
+
+
+def serve_mcp():
+    factory = model_factory_for()
+    indexes: dict[str, Index] = {}
+
+    def send(msg):
+        sys.stdout.write(json.dumps(msg) + "\n")
+        sys.stdout.flush()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except ValueError:
+            continue
+        mid, method = req.get("id"), req.get("method")
+        if method == "initialize":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "protocolVersion": req.get("params", {}).get("protocolVersion", "2024-11-05"),
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "semsearch", "version": "1.0"}}})
+        elif method == "tools/list":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [TOOL_DEF]}})
+        elif method == "tools/call":
+            args = req.get("params", {}).get("arguments", {}) or {}
+            try:
+                corpus = research_root(args.get("root"))
+                idx = indexes.get(str(corpus.root)) or Index(corpus)
+                indexes[str(corpus.root)] = idx
+                idx.update(factory, quiet=True)
+                res = search(idx, factory, str(args["query"]), int(args.get("k", 10)), args.get("paths"))
+                text = "\n".join(f"{r['path']}:{r['lines']}  score {r['score']:.3f}"
+                                 + (f"  [{r['heading']}]" if r["heading"] else "")
+                                 + (f"  (linked: named in {r['linked_from']})" if r.get("linked_from") else "")
+                                 + f"\n    {r['snippet']}" for r in res) or "no results"
+                send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}],
+                                                              "isError": False}})
+            except Exception as e:  # report, keep serving
+                send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": f"error: {e}"}],
+                                                              "isError": True}})
+        elif method in ("ping",):
+            send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        elif mid is not None:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"unknown method {method}"}})
+
+
+# ----------------------------------------------------------------------------------------- main
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if argv[:1] == ["setup"]:
+        MODEL_DIR.mkdir(parents=True, exist_ok=True)
+        e = Embedder(local_only=False)
+        v = e.query_embed("setup check")
+        print(f"semsearch: model {MODEL} ready in {MODEL_DIR} ({len(v)} dimensions, device {e.device}). "
+              "Queries now run offline.")
+        return 0
+    if argv[:1] == ["mcp"]:
+        serve_mcp()
+        return 0
+    if argv[:1] == ["selftest-net"]:
+        # prove the guard: every way out of this process is refused
+        tries = {"connect": lambda: socket.create_connection(("example.com", 443), timeout=3),
+                 "dns": lambda: socket.getaddrinfo("example.com", 443),
+                 "raw-socket": lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM).connect(("93.184.215.14", 443)),
+                 "urllib": lambda: __import__("urllib.request").request.urlopen("https://example.com", timeout=3)}
+        res = {}
+        for name, f in tries.items():
+            try:
+                f()
+                res[name] = "CONNECTED"
+            except Exception as e:
+                res[name] = f"blocked ({type(e).__name__})"
+        print(json.dumps(res))
+        return 0 if all(v.startswith("blocked") for v in res.values()) else 1
+    if argv[:1] == ["index"]:
+        p = argparse.ArgumentParser(prog="semsearch index")
+        p.add_argument("--full", action="store_true", help="re-embed everything")
+        p.add_argument("--root")
+        a = p.parse_args(argv[1:])
+        idx = Index(research_root(a.root))
+        stats = idx.update(model_factory_for(), full=a.full)
+        print(json.dumps(stats))
+        return 0
+    p = argparse.ArgumentParser(prog="semsearch", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("query")
+    p.add_argument("-k", type=int, default=10)
+    p.add_argument("--paths", nargs="+", help="globs relative to the research folder (** allowed)")
+    p.add_argument("--alpha", type=float, default=0.7, help="weight of the embedding score (rest: BM25)")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--no-update", action="store_true", help="search the index as it is")
+    p.add_argument("--no-links", action="store_true", help="do not follow named results to their sections")
+    p.add_argument("--root")
+    a = p.parse_args(argv)
+    idx = Index(research_root(a.root))
+    factory = model_factory_for()
+    if not a.no_update or not idx.chunks:
+        idx.update(factory, quiet=True)
+    res = search(idx, factory, a.query, a.k, a.paths, a.alpha, link=not a.no_links)
+    print_results(res, a.json)
+    return 0 if res else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except RuntimeError as e:
+        print(e, file=sys.stderr)
+        sys.exit(2)

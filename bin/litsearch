@@ -1,0 +1,563 @@
+#!/usr/bin/env python3
+"""litsearch: search arXiv, Semantic Scholar and OpenAlex; keep a local library of papers.
+
+    litsearch search QUERY [--source arxiv|s2|openalex|all] [--limit N] [--json]
+    litsearch get ID [--library DIR] [--key KEY] [--force]
+    litsearch list [--library DIR]
+
+search  prints title, authors, year, venue, identifiers (DOI, arXiv id, OpenAlex/S2 ids), the
+        abstract and an open-access PDF link when one is known.
+get     ID is an arXiv id (2101.01234, arxiv:math/0601001), a DOI (10.1016/..., doi:...), an
+        OpenAlex work id (W2034...) or a Semantic Scholar paper id (40 hex characters). Downloads
+        the open-access PDF into the library as KEY.pdf, writes KEY.txt (pdftotext) and a notes
+        file KEY.md (metadata, read status, theorem/page numbers checked, notes). Without an
+        open-access PDF it still writes KEY.md and says the paper needs institutional access.
+list    one line per notes file: key, read status, year, title.
+
+The library is research.toml's [literature].library (default R/library; created on first `get`).
+
+PRIVACY: queries go to external services. Search generic mathematical terms only. A query that
+contains one of research.toml's [rules].private_terms is refused (exit 2) before anything is sent.
+Requests carry no API key, no e-mail address and a generic User-Agent.
+
+Exit codes: 0 ok; 1 nothing found / no open-access PDF / every source failed; 2 usage error.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SWIFT_HELPER = HERE.parent / "lib" / "pdfkit_helper.swift"
+sys.path.insert(0, str(HERE.parent / "lib"))
+from rh.config import ConfigError, load as load_config  # noqa: E402
+
+try:
+    CFG = load_config()
+except ConfigError as e:
+    sys.exit(f"litsearch: {e}")
+DEFAULT_LIBRARY = CFG.path("library") or Path.cwd() / "library"
+
+
+def private_term(text: str):
+    for t in CFG.rules["private_terms"]:
+        if re.search(r"(?<![\w])" + re.escape(t) + r"(?![\w])", text, re.I):
+            return t
+    return None
+UA = "litsearch/1.0"
+S2_TRIES = 4  # lowered to 2 for `--source all`, so a rate-limited S2 does not stall the other sources
+TIMEOUT = 30
+MAX_PDF_BYTES = 200 * 1024 * 1024
+ATOM = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom",
+        "os": "http://a9.com/-/spec/opensearch/1.1/"}
+READ_STATUSES = ("unread", "abstract only", "primary source read")
+# arXiv's search returns nothing when a stop word is one of the AND-ed terms
+STOP = {"a", "an", "the", "on", "of", "and", "or", "for", "in", "to", "with", "from", "by", "at", "is",
+        "are", "as", "its", "via", "into", "over", "under", "between"}
+
+
+def arxiv_terms(text: str) -> list[str]:
+    return [w for w in re.findall(r"[A-Za-z0-9]+", text) if w.lower() not in STOP]
+
+
+class FetchError(Exception):
+    pass
+
+
+def fetch(url: str, *, binary: bool = False, tries: int = 5, accept: str | None = None):
+    # Semantic Scholar's keyless pool is often rate-limited; give it fewer, shorter retries.
+    if "semanticscholar.org" in url:
+        tries = min(tries, S2_TRIES)
+    """GET with backoff on 429/5xx. Returns bytes (binary) or decoded text."""
+    delay = 2.0
+    last = None
+    for attempt in range(tries):
+        req = urllib.request.Request(url, headers={"User-Agent": UA, **({"Accept": accept} if accept else {})})
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                data = r.read(MAX_PDF_BYTES + 1)
+                if len(data) > MAX_PDF_BYTES:
+                    raise FetchError(f"response larger than {MAX_PDF_BYTES // 2**20} MB")
+                return data if binary else data.decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as e:
+            last = f"HTTP {e.code}"
+            if e.code == 429 or 500 <= e.code < 600:
+                ra = e.headers.get("Retry-After")
+                wait = float(ra) if ra and ra.replace(".", "", 1).isdigit() else delay
+                wait = min(wait, 60.0)
+                print(f"  [{urllib.parse.urlsplit(url).netloc}: {last}, retrying in {wait:.0f} s]", file=sys.stderr)
+                time.sleep(wait)
+                delay *= 2
+                continue
+            raise FetchError(f"{last} from {urllib.parse.urlsplit(url).netloc}") from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            last = str(getattr(e, "reason", e))
+            time.sleep(delay)
+            delay *= 2
+    raise FetchError(f"{last} from {urllib.parse.urlsplit(url).netloc} after {tries} tries")
+
+
+def norm_space(s: str | None) -> str:
+    return re.sub(r"\s+", " ", s or "").strip()
+
+
+# --------------------------------------------------------------------------- sources
+
+def arxiv_parse(xml_text: str) -> list[dict]:
+    root = ET.fromstring(xml_text)
+    out = []
+    for e in root.findall("a:entry", ATOM):
+        abs_url = e.findtext("a:id", default="", namespaces=ATOM)
+        m = re.search(r"arxiv\.org/abs/(.+?)(v\d+)?$", abs_url)
+        if not m:
+            continue
+        aid = m.group(1)
+        pdf = next((l.get("href") for l in e.findall("a:link", ATOM) if l.get("title") == "pdf"),
+                   f"https://arxiv.org/pdf/{aid}")
+        out.append({
+            "source": "arxiv",
+            "title": norm_space(e.findtext("a:title", namespaces=ATOM)),
+            "authors": [norm_space(a.findtext("a:name", namespaces=ATOM)) for a in e.findall("a:author", ATOM)],
+            "year": (e.findtext("a:published", default="", namespaces=ATOM) or "")[:4] or None,
+            "venue": norm_space(e.findtext("arxiv:journal_ref", namespaces=ATOM)) or "arXiv preprint",
+            "doi": norm_space(e.findtext("arxiv:doi", namespaces=ATOM)) or None,
+            "arxiv": aid,
+            "abstract": norm_space(e.findtext("a:summary", namespaces=ATOM)),
+            "pdf": pdf.replace("http://", "https://"),
+            "url": f"https://arxiv.org/abs/{aid}",
+        })
+    return out
+
+
+def arxiv_search(query: str, limit: int) -> list[dict]:
+    words = arxiv_terms(query)
+    sq = " AND ".join(f"all:{w}" for w in words) or "all:" + query
+    url = "https://export.arxiv.org/api/query?" + urllib.parse.urlencode(
+        {"search_query": sq, "start": 0, "max_results": limit, "sortBy": "relevance"})
+    return arxiv_parse(fetch(url))
+
+
+def arxiv_lookup(aid: str) -> dict | None:
+    url = "https://export.arxiv.org/api/query?" + urllib.parse.urlencode({"id_list": aid, "max_results": 1})
+    res = arxiv_parse(fetch(url))
+    return res[0] if res else None
+
+
+S2_FIELDS = "title,authors,year,venue,abstract,externalIds,openAccessPdf,url,citationCount"
+
+
+def s2_record(p: dict) -> dict:
+    ext = p.get("externalIds") or {}
+    oa = p.get("openAccessPdf") or {}
+    return {
+        "source": "s2",
+        "title": norm_space(p.get("title")),
+        "authors": [a.get("name", "") for a in p.get("authors") or []],
+        "year": str(p["year"]) if p.get("year") else None,
+        "venue": p.get("venue") or None,
+        "doi": ext.get("DOI"),
+        "arxiv": ext.get("ArXiv"),
+        "s2": p.get("paperId"),
+        "abstract": norm_space(p.get("abstract")),
+        "pdf": oa.get("url") or None,
+        "url": p.get("url"),
+        "citations": p.get("citationCount"),
+    }
+
+
+def s2_search(query: str, limit: int) -> list[dict]:
+    url = "https://api.semanticscholar.org/graph/v1/paper/search?" + urllib.parse.urlencode(
+        {"query": query, "limit": limit, "fields": S2_FIELDS})
+    data = json.loads(fetch(url))
+    return [s2_record(p) for p in data.get("data") or []]
+
+
+def s2_lookup(pid: str) -> dict | None:
+    url = f"https://api.semanticscholar.org/graph/v1/paper/{urllib.parse.quote(pid, safe=':/')}?" + \
+        urllib.parse.urlencode({"fields": S2_FIELDS})
+    try:
+        return s2_record(json.loads(fetch(url)))
+    except FetchError:
+        return None
+
+
+def openalex_abstract(inv: dict | None) -> str:
+    if not inv:
+        return ""
+    pos = sorted((i, w) for w, idxs in inv.items() for i in idxs)
+    return " ".join(w for _, w in pos)
+
+
+def openalex_record(w: dict) -> dict:
+    ids = w.get("ids") or {}
+    doi = (w.get("doi") or "").replace("https://doi.org/", "") or None
+    arxiv = None
+    for loc in w.get("locations") or []:
+        lp = (loc.get("landing_page_url") or "") + " " + (loc.get("pdf_url") or "")
+        m = re.search(r"arxiv\.org/(?:abs|pdf)/([^\s?#]+?)(?:v\d+)?(?:\.pdf)?(?:\s|$)", lp + " ")
+        if m:
+            arxiv = m.group(1)
+            break
+    best = w.get("best_oa_location") or {}
+    oa = w.get("open_access") or {}
+    pdf = best.get("pdf_url") or None
+    if not pdf and arxiv:
+        pdf = f"https://arxiv.org/pdf/{arxiv}"
+    src = ((w.get("primary_location") or {}).get("source") or {}).get("display_name")
+    return {
+        "source": "openalex",
+        "title": norm_space(w.get("title") or w.get("display_name")),
+        "authors": [(a.get("author") or {}).get("display_name", "") for a in w.get("authorships") or []],
+        "year": str(w["publication_year"]) if w.get("publication_year") else None,
+        "venue": src,
+        "doi": doi,
+        "arxiv": arxiv,
+        "openalex": (ids.get("openalex") or w.get("id") or "").rsplit("/", 1)[-1] or None,
+        "abstract": norm_space(openalex_abstract(w.get("abstract_inverted_index"))),
+        "pdf": pdf,
+        "oa_url": oa.get("oa_url"),
+        "url": w.get("doi") or w.get("id"),
+        "citations": w.get("cited_by_count"),
+    }
+
+
+def openalex_search(query: str, limit: int) -> list[dict]:
+    url = "https://api.openalex.org/works?" + urllib.parse.urlencode({"search": query, "per-page": limit})
+    data = json.loads(fetch(url))
+    return [openalex_record(w) for w in data.get("results") or []]
+
+
+def openalex_lookup(ident: str) -> dict | None:
+    url = f"https://api.openalex.org/works/{urllib.parse.quote(ident, safe=':/')}"
+    try:
+        return openalex_record(json.loads(fetch(url)))
+    except FetchError:
+        return None
+
+
+SEARCHERS = {"arxiv": arxiv_search, "s2": s2_search, "openalex": openalex_search}
+
+
+# --------------------------------------------------------------------------- identifiers
+
+def classify(ident: str) -> tuple[str, str]:
+    s = ident.strip()
+    low = s.lower()
+    for pre in ("https://doi.org/", "http://doi.org/", "doi.org/", "doi:"):
+        if low.startswith(pre):
+            return "doi", s[len(pre):]
+    for pre in ("https://arxiv.org/abs/", "https://arxiv.org/pdf/", "http://arxiv.org/abs/", "arxiv:"):
+        if low.startswith(pre):
+            return "arxiv", re.sub(r"(v\d+)?(\.pdf)?$", "", s[len(pre):])
+    if re.fullmatch(r"10\.\d{4,9}/\S+", s):
+        return "doi", s
+    if re.fullmatch(r"\d{4}\.\d{4,5}(v\d+)?", s) or re.fullmatch(r"[a-z\-]+(\.[A-Z]{2})?/\d{7}(v\d+)?", s):
+        return "arxiv", re.sub(r"v\d+$", "", s)
+    if re.fullmatch(r"(https://openalex\.org/)?W\d+", s):
+        return "openalex", s.rsplit("/", 1)[-1]
+    if re.fullmatch(r"[0-9a-f]{40}", low):
+        return "s2", low
+    raise ValueError(f"cannot tell what kind of identifier {ident!r} is (arXiv id, DOI, OpenAlex W-id, S2 id)")
+
+
+def merge(*recs: dict | None) -> dict:
+    out: dict = {}
+    for r in recs:
+        if not r:
+            continue
+        for k, v in r.items():
+            if v and not out.get(k):
+                out[k] = v
+    out["sources"] = [r["source"] for r in recs if r]
+    return out
+
+
+def resolve(ident: str) -> dict:
+    kind, val = classify(ident)
+    if kind == "arxiv":
+        a = arxiv_lookup(val)
+        o = openalex_lookup(f"doi:{a['doi']}") if a and a.get("doi") else None
+        return merge(a, o)
+    if kind == "doi":
+        o = openalex_lookup(f"doi:{val}")
+        s = s2_lookup(f"DOI:{val}")
+        a = arxiv_lookup((o or {}).get("arxiv") or (s or {}).get("arxiv")) \
+            if (o or {}).get("arxiv") or (s or {}).get("arxiv") else None
+        rec = merge(o, s, a)  # journal metadata first; arXiv fills in the id and the PDF
+        rec.setdefault("doi", val)
+        return arxiv_by_title(rec)
+    if kind == "openalex":
+        o = openalex_lookup(val)
+        a = arxiv_lookup(o["arxiv"]) if o and o.get("arxiv") else None
+        return arxiv_by_title(merge(o, a))
+    s = s2_lookup(val)
+    a = arxiv_lookup(s["arxiv"]) if s and s.get("arxiv") else None
+    return arxiv_by_title(merge(s, a))
+
+
+def _norm_title(t: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (t or "").lower())
+
+
+def arxiv_by_title(rec: dict) -> dict:
+    """No open-access PDF known: look for an arXiv version with exactly the same title."""
+    if rec.get("arxiv") or rec.get("pdf") or not rec.get("title"):
+        return rec
+    words = arxiv_terms(rec["title"])[:10]
+    if not words:
+        return rec
+    url = "https://export.arxiv.org/api/query?" + urllib.parse.urlencode(
+        {"search_query": " AND ".join(f"ti:{w}" for w in words), "max_results": 5})
+    try:
+        hits = arxiv_parse(fetch(url))
+    except (FetchError, ET.ParseError):
+        return rec
+    for h in hits:
+        if _norm_title(h["title"]) == _norm_title(rec["title"]):
+            rec["arxiv"] = h["arxiv"]
+            rec["pdf"] = h["pdf"]
+            rec["arxiv_note"] = ("arXiv version found by exact title match; check it is the same paper "
+                                 "and note any differences from the published version")
+            rec.setdefault("sources", []).append("arxiv (title match)")
+            break
+    return rec
+
+
+def make_key(rec: dict) -> str:
+    first = (rec.get("authors") or ["anon"])[0]
+    last = re.sub(r"[^a-z]", "", first.split()[-1].lower() if first.split() else "anon") or "anon"
+    word = next((w for w in re.findall(r"[a-z]+", (rec.get("title") or "").lower()) if w not in STOP), "paper")
+    return f"{last}{rec.get('year') or 'nd'}{word}"
+
+
+# --------------------------------------------------------------------------- output
+
+def print_records(recs: list[dict], header: str) -> None:
+    print(header)
+    for i, r in enumerate(recs, 1):
+        auth = ", ".join(r["authors"][:4]) + (" et al." if len(r["authors"]) > 4 else "")
+        print(f"\n[{i}] {r['title']}")
+        print(f"    {auth} ({r.get('year') or 'n.d.'}){' - ' + r['venue'] if r.get('venue') else ''}")
+        ids = [f"{k}: {r[k]}" for k in ("doi", "arxiv", "openalex", "s2") if r.get(k)]
+        if ids:
+            print("    " + "; ".join(ids))
+        if r.get("citations") is not None:
+            print(f"    cited by {r['citations']}")
+        print(f"    open-access PDF: {r.get('pdf') or 'none known'}")
+        ab = r.get("abstract") or "(no abstract available)"
+        print("    abstract: " + (ab if len(ab) <= 900 else ab[:900] + " ..."))
+
+
+def cmd_search(a) -> int:
+    global S2_TRIES
+    t = private_term(a.query)
+    if t:
+        print(f"litsearch: refused: the query contains the private term {t!r} (research.toml [rules]."
+              "private_terms). Translate the question into generic terms.", file=sys.stderr)
+        return 2
+    sources = list(SEARCHERS) if a.source == "all" else [a.source]
+    if a.source == "all":
+        S2_TRIES = 2
+    results: dict[str, list[dict]] = {}
+    errors: dict[str, str] = {}
+    for s in sources:
+        try:
+            results[s] = SEARCHERS[s](a.query, a.limit)
+        except (FetchError, ET.ParseError, json.JSONDecodeError) as e:
+            errors[s] = str(e)
+    if a.json:
+        print(json.dumps({"query": a.query, "results": results, "errors": errors}, indent=2))
+    else:
+        for s in sources:
+            if s in errors:
+                print(f"== {s}: FAILED ({errors[s]})\n")
+            else:
+                print_records(results[s], f"== {s}: {len(results[s])} result(s)")
+                print()
+    found = sum(len(v) for v in results.values())
+    return 0 if found else 1
+
+
+def pdf_to_text(pdf: Path, txt: Path) -> str | None:
+    if shutil.which("pdftotext"):
+        r = subprocess.run(["pdftotext", "-layout", str(pdf), str(txt)], capture_output=True, text=True)
+    else:
+        r = subprocess.run(["swift", str(SWIFT_HELPER), "text", str(pdf), str(txt)], capture_output=True, text=True)
+    return None if r.returncode == 0 else (r.stderr.strip() or "text extraction failed")
+
+
+def pdf_pages(pdf: Path) -> int | None:
+    if not shutil.which("pdfinfo"):
+        return None
+    r = subprocess.run(["pdfinfo", str(pdf)], capture_output=True, text=True)
+    m = re.search(r"^Pages:\s+(\d+)", r.stdout, re.M)
+    return int(m.group(1)) if m else None
+
+
+def notes_text(rec: dict, key: str, pdf_info: str, files: str) -> str:
+    ids = [f"{k}: {rec[k]}" for k in ("doi", "arxiv", "openalex", "s2") if rec.get(k)]
+    return f"""# {rec.get('title') or key}
+
+- Key: {key}
+- Authors: {', '.join(rec.get('authors') or []) or '?'}
+- Year / venue: {rec.get('year') or '?'} / {rec.get('venue') or '?'}
+- Identifiers: {'; '.join(ids) or '-'}
+- Metadata from: {', '.join(rec.get('sources') or [])} (litsearch, {dt.date.today().isoformat()})
+- PDF: {pdf_info}{chr(10) + "- Note: " + rec["arxiv_note"] if rec.get("arxiv_note") else ""}
+- Files: {files}
+- Read status: unread
+  <!-- one of: unread | abstract only | primary source read -->
+- Checked (theorem / lemma / page numbers read in the primary source):
+  - (none yet)
+
+## Abstract
+
+{rec.get('abstract') or '(no abstract available)'}
+
+## Notes
+
+"""
+
+
+def find_existing(lib: Path, rec: dict) -> str | None:
+    """Key of a notes file in the library that already records one of this paper's identifiers."""
+    wanted = [f"{k}: {rec[k]}" for k in ("doi", "arxiv") if rec.get(k)]
+    for md in lib.glob("*.md"):
+        m = re.search(r"^- Identifiers:\s*(.+)$", md.read_text(errors="replace"), re.M)
+        if m and any(w.lower() in m.group(1).lower() for w in wanted):
+            return md.stem
+    return None
+
+
+def cmd_get(a) -> int:
+    t = private_term(a.id)
+    if t:
+        print(f"litsearch: refused: the identifier contains the private term {t!r}.", file=sys.stderr)
+        return 2
+    try:
+        rec = resolve(a.id)
+    except ValueError as e:
+        print(f"litsearch: {e}", file=sys.stderr)
+        return 2
+    except (FetchError, ET.ParseError, json.JSONDecodeError) as e:
+        print(f"litsearch: lookup failed: {e}", file=sys.stderr)
+        return 1
+    if not rec.get("title"):
+        print(f"litsearch: no metadata found for {a.id}", file=sys.stderr)
+        return 1
+    lib = Path(a.library).expanduser().resolve()
+    lib.mkdir(parents=True, exist_ok=True)
+    existing = find_existing(lib, rec)
+    if existing and not a.force:
+        print(f"{existing}: already in the library ({lib / (existing + '.md')}); use --force to re-download")
+        return 0
+    key = existing or a.key or make_key(rec)
+    notes = lib / f"{key}.md"
+    keep_notes = bool(existing)
+    if notes.exists() and not existing:
+        # never clobber someone's notes; pick the next free key
+        base, n = key, 2
+        while (lib / f"{base}{chr(ord('a') + n - 1)}.md").exists():
+            n += 1
+        key = f"{base}{chr(ord('a') + n - 1)}"
+        notes = lib / f"{key}.md"
+    pdf_path, txt_path = lib / f"{key}.pdf", lib / f"{key}.txt"
+    candidates = [u for u in (rec.get("pdf"), rec.get("oa_url"),
+                              f"https://arxiv.org/pdf/{rec['arxiv']}" if rec.get("arxiv") else None) if u]
+    got = None
+    errs = []
+    for url in dict.fromkeys(candidates):
+        try:
+            data = fetch(url, binary=True, accept="application/pdf")
+        except FetchError as e:
+            errs.append(f"{url}: {e}")
+            continue
+        if not data.startswith(b"%PDF"):
+            errs.append(f"{url}: not a PDF (probably a landing page)")
+            continue
+        pdf_path.write_bytes(data)
+        got = (url, len(data), hashlib.sha256(data).hexdigest()[:16])
+        break
+    rec["_has_pdf"] = bool(got)
+    if got:
+        url, size, sha = got
+        err = pdf_to_text(pdf_path, txt_path)
+        pages = pdf_pages(pdf_path)
+        pdf_info = f"{url} (downloaded {dt.date.today().isoformat()}, {size // 1024} KB" + \
+                   (f", {pages} pages" if pages else "") + f", sha256 {sha}…)"
+        files = f"{pdf_path.name}, " + (txt_path.name if not err else f"(text extraction failed: {err})")
+    else:
+        pdf_info = "no open-access PDF found - NEEDS INSTITUTIONAL ACCESS" + (f" (tried: {'; '.join(errs)})" if errs else "")
+        files = f"{notes.name} only"
+    if keep_notes:
+        print(f"  kept the existing notes file (PDF now: {pdf_info})")
+    else:
+        notes.write_text(notes_text(rec, key, pdf_info, files))
+    print(f"{key}: {rec['title']}")
+    print(f"  notes: {notes}")
+    if got:
+        print(f"  pdf:   {pdf_path}")
+        if txt_path.exists():
+            print(f"  text:  {txt_path}")
+        return 0
+    print("  no open-access PDF: needs institutional access to " + (f"doi:{rec['doi']}" if rec.get("doi") else a.id))
+    return 1
+
+
+def cmd_list(a) -> int:
+    lib = Path(a.library).expanduser()
+    if not lib.is_dir():
+        print(f"no library at {lib}")
+        return 1
+    rows = []
+    for md in sorted(lib.glob("*.md")):
+        t = md.read_text(errors="replace")
+        title = (t.splitlines() or [""])[0].lstrip("# ").strip()
+        st = re.search(r"^- Read status:\s*(.+)$", t, re.M)
+        yr = re.search(r"^- Year / venue:\s*(\S+)", t, re.M)
+        rows.append((md.stem, st.group(1).strip() if st else "?", yr.group(1) if yr else "?", title))
+    for r in rows:
+        print(f"{r[0]:32} {r[1]:22} {r[2]:6} {r[3]}")
+    return 0 if rows else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="litsearch", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("search", help="search for papers")
+    s.add_argument("query")
+    s.add_argument("--source", choices=["arxiv", "s2", "openalex", "all"], default="all")
+    s.add_argument("--limit", type=int, default=5)
+    s.add_argument("--json", action="store_true")
+    g = sub.add_parser("get", help="download a paper into the library")
+    g.add_argument("id")
+    g.add_argument("--library", default=str(DEFAULT_LIBRARY))
+    g.add_argument("--key", help="file name stem in the library (default lastnameYEARword)")
+    g.add_argument("--force", action="store_true", help="overwrite an existing notes file with the same key")
+    l_ = sub.add_parser("list", help="list the library")
+    l_.add_argument("--library", default=str(DEFAULT_LIBRARY))
+    try:
+        a = p.parse_args(argv)
+    except SystemExit as e:
+        return 2 if e.code else 0
+    if a.cmd == "search" and not (1 <= a.limit <= 100):
+        print("litsearch: --limit must be 1..100", file=sys.stderr)
+        return 2
+    return {"search": cmd_search, "get": cmd_get, "list": cmd_list}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

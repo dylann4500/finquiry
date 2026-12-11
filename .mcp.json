@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "semsearch": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "--quiet", "--offline", "--script", "${CLAUDE_PLUGIN_ROOT}/bin/semsearch", "mcp"],
+      "env": {"CLAUDE_PROJECT_DIR": "${CLAUDE_PROJECT_DIR}"}
+    }
+  }
+}
