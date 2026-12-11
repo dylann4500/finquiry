@@ -1,0 +1,1303 @@
+#!/usr/bin/env python3
+"""claimgraph: what depends on what, across the papers, the Lean project and the claims ledger.
+
+    claimgraph deps X            everything X rests on (transitively)
+    claimgraph impact X          everything that rests on X: paper results, Lean theorems,
+                                 ledger and README rows, Lean docstrings
+    claimgraph check [--accept]  drift report (exit 1 if drift); --accept pins the current
+                                 reading of every ledger/README/docstring reference
+    claimgraph export --json | --dot
+    claimgraph show X            one node and its direct edges
+
+X is a label (`thm:main`, or `A:thm:main` when several papers have it), a printed number with a
+paper prefix (`A 3.2`, `A Lemma 4.1`, `B 2.5`, `A (3.1)`, `A Section 4`, `B Lemma A.1`), or a Lean
+name (`Main.lemma_x`, any unique suffix of the full name).
+
+Configuration: research.toml, found at or above the working directory (RESEARCH_CONFIG names the
+file directly; `--root DIR` searches from DIR instead and wins over both). R is the research root,
+[project] root.
+- [papers]: one entry per paper, in the order given; the first is the default paper when a
+  reference names none. For example
+      A = {dir = "paper/main", words = ['[Mm]ain\\s+paper', 'Paper\\s+A']}
+      B = {dir = "paper/companion", words = ['[Cc]ompanion(?:\\s+paper)?'], cites = {mainref = "A"}}
+  The key is the prefix that names the paper in references (letters, digits, _); `dir` holds its
+  main.tex (relative to R); `words` are regular expressions (no capturing groups) for the other ways
+  ledger/README/docstring text names the paper; `cites` maps a \\bibitem key of this paper to the
+  prefix of the paper it cites. With no papers the graph has the Lean project and the ledger only.
+- [lean] project and library: the lake project folder (relative to R) and its root module (default:
+  the folder name). With no project the Lean part, the Lean README and Lean docstrings are left out.
+  The Lean README is <project>/README.md, if it exists.
+- [state] ledger: the claims ledger (default R/LEDGER.md).
+- Pins: R/.research/claimgraph.pins.json (`--pins` overrides; it belongs in git). Caches (the
+  Lean dump, paper builds): R/.research/cache/claimgraph/ (`--cache` overrides).
+
+Sources:
+- each paper (appendix results are numbered A.1, B.1 ...): every \\label'd result, definition,
+  remark, example, equation, section, figure and table. X -> Y when Y is \\ref'd or \\eqref'd in
+  X's statement or proof; an equation rests on the result (or proof) it sits in; \\ref's in running
+  text are kept as "prose" edges from the enclosing section (shown, never followed). Current
+  numbers come from the .aux of a paper-check build (paper-check sits next to claimgraph).
+- the Lean project: module imports, and for each constant the project constants its type and
+  value use (a Lean metaprogram; auxiliary constants such as match_1 or proof_1 are collapsed).
+- the ledger, the Lean README (tables and bullet lines) and Lean docstrings: which result numbers,
+  Lean names and scripts each row or docstring cites. A row (or README file row) citing results
+  and Lean names makes those Lean constants formalisations of them.
+- cross-paper: \\cite{KEY}, for a KEY in the citing paper's `cites`, links to the cited result when
+  a number is given ("Theorem 2.4 of \\cite{KEY}" or "\\cite[Corollary~3.1]{KEY}"), otherwise to
+  the paper; a README or ledger cell "A Theorem 3.2 = B Theorem 1.1" makes the two results the
+  same claim. A numbered citation is pinned and drift-checked like a ledger reference.
+
+Drift (`check`): a reference to a number that no longer exists, or that now names another kind of
+result; a reference whose number now resolves to a different label than when it was last accepted
+(the pins, written by `check --accept`); Lean names cited in the ledger or README that do not
+exist; labels never referenced; Lean theorems used by no claim.
+Exit codes: 0 no drift, 1 drift found (or X not found), 2 usage, configuration or build error.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections import defaultdict, deque
+
+TOOLS = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOLS.parent / "lib"))
+from rh import config as rhconfig  # noqa: E402
+
+# The papers, set from research.toml by configure(): prefix -> folder (relative to R), the word forms
+# that stand for each paper besides its prefix, and per citing paper its bibitem key -> cited paper.
+PAPERS: dict[str, str] = {}
+PAPER_WORDS: dict[str, list[str]] = {}
+CITE_KEYS: dict[str, dict[str, str]] = {}
+PREFIX_ALT = "(?!)"           # regex alternation of the prefixes (never matches with no papers)
+WORD_ALT = "(?!)"             # ... of the prefixes and the word forms
+DEFAULT_PAPER: str | None = None
+
+
+def _alt(xs) -> str:
+    xs = list(xs)
+    return "|".join(xs) if xs else "(?!)"
+
+
+def configure(papers: dict, dirs: dict) -> None:
+    """Read the [papers] table (validated here; ConfigError on a bad entry) into the globals above."""
+    global PAPERS, PAPER_WORDS, CITE_KEYS, PREFIX_ALT, WORD_ALT, DEFAULT_PAPER, REF_RE
+    ps, words, cites = {}, {}, {}
+    for k, v in papers.items():
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", k):
+            raise rhconfig.ConfigError(f"papers.{k}: a paper prefix is letters, digits and _, starting with a letter")
+        ps[k] = dirs[k]
+        ws = v.get("words", [])
+        if not isinstance(ws, list) or not all(isinstance(w, str) for w in ws):
+            raise rhconfig.ConfigError(f"papers.{k}.words must be a list of regular expressions")
+        for w in ws:
+            try:
+                rx = re.compile(w)
+            except re.error as e:
+                raise rhconfig.ConfigError(f"papers.{k}.words: {w!r} is not a regular expression ({e})") from None
+            if rx.groups:
+                raise rhconfig.ConfigError(f"papers.{k}.words: {w!r} has a capturing group; use (?:...)")
+        words[k] = list(ws)
+        cs = v.get("cites", {})
+        if not isinstance(cs, dict) or not all(isinstance(c, str) for c in cs.values()):
+            raise rhconfig.ConfigError(f"papers.{k}.cites must be a table bibkey = \"PREFIX\"")
+        cites[k] = dict(cs)
+    for k, cs in cites.items():
+        for bib, other in cs.items():
+            if other not in ps:
+                raise rhconfig.ConfigError(f"papers.{k}.cites.{bib} = {other!r}, which is not a paper in [papers]")
+    PAPERS, PAPER_WORDS, CITE_KEYS = ps, words, cites
+    PREFIX_ALT = _alt(re.escape(k) for k in PAPERS)
+    WORD_ALT = _alt([re.escape(k) for k in PAPERS] + [w for k in PAPERS for w in PAPER_WORDS[k]])
+    DEFAULT_PAPER = next(iter(PAPERS), None)
+    REF_RE = ref_re()
+
+
+def paper_of_word(word: str, default: str) -> str:
+    """The paper a prefix or word form ("A", "main paper", "companion's") stands for."""
+    w = re.sub(r"\s+", " ", word.strip())
+    for k in PAPERS:
+        if w == k:
+            return k
+    for k in PAPERS:
+        if any(re.match(x, word) for x in PAPER_WORDS.get(k, [])):
+            return k
+    return default
+
+
+LOGICAL = {"ref", "in", "cite", "same", "uses", "formalizes"}
+
+# ----------------------------------------------------------------------------------------- utils
+
+
+def sha_files(paths) -> str:
+    h = hashlib.sha256()
+    for p in sorted(paths):
+        h.update(str(p).encode())
+        try:
+            h.update(pathlib.Path(p).read_bytes())
+        except OSError:
+            pass
+    return h.hexdigest()[:20]
+
+
+def strip_comment(line: str) -> str:
+    out, i = [], 0
+    while i < len(line):
+        c = line[i]
+        if c == "\\" and i + 1 < len(line):
+            out.append(line[i:i + 2])
+            i += 2
+            continue
+        if c == "%":
+            break
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def balanced(text: str, pos: int, open_c: str, close_c: str) -> int:
+    """Index just past the group that opens at text[pos] == open_c; -1 if unbalanced."""
+    depth = 0
+    for i in range(pos, len(text)):
+        if text[i] == open_c:
+            depth += 1
+        elif text[i] == close_c:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return -1
+
+
+# ---------------------------------------------------------------------------------------- papers
+
+class Source:
+    """The text of a paper with \\input followed, comments stripped, and a map back to file:line."""
+
+    def __init__(self, main: pathlib.Path):
+        self.root = main.parent
+        self.files: list[pathlib.Path] = []
+        self.lines: list[tuple[str, int]] = []
+        parts = []
+        for f, n, line in self._lines(main, set()):
+            self.lines.append((f, n))
+            parts.append(line)
+        self.text = "\n".join(parts) + "\n"
+        self.starts, off = [], 0
+        for line in parts:
+            self.starts.append(off)
+            off += len(line) + 1
+
+    def _lines(self, path: pathlib.Path, seen: set):
+        if path in seen or not path.exists():
+            return
+        seen.add(path)
+        self.files.append(path)
+        rel = str(path.relative_to(self.root))
+        for n, raw in enumerate(path.read_text(errors="replace").splitlines(), 1):
+            line = strip_comment(raw)
+            m = re.search(r"\\(?:input|include)\{([^}]+)\}", line)
+            if m:
+                sub = self.root / m.group(1)
+                if sub.suffix != ".tex":
+                    sub = sub.with_suffix(".tex")
+                yield rel, n, line[:m.start()]
+                yield from self._lines(sub, seen)
+                yield rel, n, line[m.end():]
+                continue
+            yield rel, n, line
+
+    def where(self, off: int) -> tuple[str, int]:
+        import bisect
+        i = max(0, bisect.bisect_right(self.starts, off) - 1)
+        return self.lines[i] if self.lines else ("?", 0)
+
+
+THM_DEFAULTS = {"theorem": "Theorem", "lemma": "Lemma", "proposition": "Proposition", "corollary": "Corollary",
+                "definition": "Definition", "remark": "Remark", "example": "Example", "conjecture": "Conjecture"}
+EQ_ENVS = {"equation", "align", "gather", "multline", "eqnarray", "equation*", "align*", "flalign"}
+FLOATS = {"figure": "Figure", "table": "Table", "figure*": "Figure", "table*": "Table"}
+SECTIONS = {"section": 1, "subsection": 2, "subsubsection": 3}
+TOKEN = re.compile(r"\\(begin|end)\{([A-Za-z*]+)\}|\\label\{([^}]+)\}"
+                   r"|\\(?:eq|c|C|auto|name|page)?ref\{([^}]+)\}"
+                   r"|\\(section|subsection|subsubsection)(\*?)(?=[\[{])|\\(appendix)\b"
+                   r"|\\cite[a-zA-Z]*\*?(\[[^\]]*\])?\{([^}]+)\}")
+
+
+def theorem_envs(src: Source) -> tuple[dict, dict]:
+    envs, starred = dict(THM_DEFAULTS), {}
+    for m in re.finditer(r"\\newtheorem(\*?)\{([A-Za-z]+)\}(?:\[[^\]]*\])?\{([^}]+)\}", src.text):
+        envs[m.group(2)] = m.group(3)
+        if m.group(1):
+            starred[m.group(2)] = m.group(3)
+    return envs, starred
+
+
+def parse_paper(key: str, root: pathlib.Path, numbers: dict) -> tuple[dict, list, list]:
+    """Nodes and edges of one paper. Every theorem-like environment and section is a node: a
+    labelled one is `KEY:label`; an unlabelled one is `KEY:@<kind>-<hash of its first words>`,
+    which survives renumbering. Numbers come from the .aux for labels and from replaying the
+    theorem and section counters for the rest (checked against the .aux; mismatches are returned)."""
+    src = Source(root / PAPERS[key] / "main.tex")
+    text = src.text
+    envs, starred = theorem_envs(src)
+    nodes: dict[str, dict] = {}
+    edges: list[tuple] = []
+    alias: dict[str, str] = {}          # synthetic id -> label id, when a label turns up later
+    stack: list[dict] = []
+    section_stack: dict[int, str] = {}
+    sec = [0, 0, 0]                     # section, subsection, subsubsection counters
+    thm = 0
+    appendix = False
+    last_result = None
+    paper_id = f"paper:{key}"
+    mismatches: list[str] = []
+
+    def sec_name(level: int) -> str:
+        head = chr(ord("A") + sec[0] - 1) if appendix else str(sec[0])
+        return ".".join([head] + [str(x) for x in sec[1:level]])
+
+    def section_owner():
+        for lvl in sorted(section_stack, reverse=True):
+            return section_stack[lvl]
+        return paper_id
+
+    def owner():
+        for fr in reversed(stack):
+            if fr["kind"] in ("result", "proof", "equation") and fr.get("id"):
+                return fr["id"], True
+            if fr["kind"] == "float" and fr.get("id"):
+                return fr["id"], False
+        return section_owner(), False
+
+    def synth(kind: str, at: int, env: str) -> str:
+        """Id of an unlabelled environment: a hash of its own first words (never of what follows it)."""
+        end = text.find("\\end{" + env + "}", at)
+        body = text[at:end if end >= 0 else at + 400]
+        words = re.sub(r"\s+", " ", re.sub(r"\\label\{[^}]*\}", "", body)).strip()[:160]
+        return f"{key}:@{kind.lower().replace(' ', '')}-{hashlib.sha1(words.encode()).hexdigest()[:8]}"
+
+    def add_node(nid, **kw):
+        f, ln = src.where(kw.pop("at"))
+        node = {"id": nid, "type": "label", "paper": key, "file": f"{PAPERS[key]}/{f}", "line": ln}
+        node.update(kw)
+        nodes[nid] = node
+        return node
+
+    for m in TOKEN.finditer(text):
+        be, env, label, refs, sect, star, appx, cite_opt, cite_keys = m.groups()
+        if be == "begin":
+            fr = {"env": env, "start": m.start()}
+            after = m.end()
+            if text[after:after + 1] == "[":
+                end = balanced(text, after, "[", "]")
+                fr["opt"] = text[after + 1:end - 1] if end > 0 else ""
+                after = end if end > 0 else after
+            if env in envs:
+                fr["kind"] = "result"
+                name = envs[env]
+                if env in starred:
+                    number = name.split()[-1]
+                else:
+                    thm += 1
+                    number = f"{sec_name(1)}.{thm}"
+                sid = synth(name.split()[0], after, env)
+                fr["id"] = sid
+                add_node(sid, kind=name.split()[0], env=env, number=number, computed=number,
+                         title=re.sub(r"\s+", " ", fr.get("opt", "")).strip(), label=f"@{name} {number}", at=m.start())
+            elif env == "proof":
+                fr["kind"] = "proof"
+                fr["id"] = last_result
+                r = re.search(r"\\ref\{([^}]+)\}", fr.get("opt", ""))
+                if r:
+                    fr["id"] = f"{key}:{r.group(1)}"
+                    fr["skip_ref"] = r.group(1)
+            elif env in EQ_ENVS:
+                fr["kind"] = "equation"
+            elif env in FLOATS:
+                fr["kind"] = "float"
+            else:
+                fr["kind"] = "other"
+            stack.append(fr)
+        elif be == "end":
+            for i in range(len(stack) - 1, -1, -1):
+                if stack[i]["env"] == env:
+                    fr = stack.pop(i)
+                    if fr["kind"] == "result":
+                        last_result = alias.get(fr["id"], fr["id"])
+                    break
+        elif label:
+            nid = f"{key}:{label}"
+            inner = stack[-1] if stack else None
+            if inner and inner["kind"] == "result" and not inner.get("labelled"):
+                old = inner["id"]
+                node = nodes.pop(old)
+                node.update(id=nid, label=label)
+                aux = numbers.get(label, (None,))[0]
+                if inner["env"] not in starred and aux is not None:
+                    if aux != node["computed"]:
+                        mismatches.append(f"{key} {label}: aux {aux}, counted {node['computed']}")
+                    node["number"] = aux
+                nodes[nid] = node
+                alias[old] = nid
+                inner["id"], inner["labelled"] = nid, True
+            elif inner and inner["kind"] in ("equation", "float") and not inner.get("id"):
+                inner["id"] = nid
+                if inner["kind"] == "equation":
+                    cont = next((alias.get(fr2["id"], fr2["id"]) for fr2 in reversed(stack[:-1]) if fr2.get("id")),
+                                None)
+                    edges.append((nid, cont or section_owner(), "in"))
+                    add_node(nid, kind="Equation", label=label, number=numbers.get(label, ("?",))[0], at=m.start())
+                else:
+                    edges.append((nid, section_owner(), "in"))
+                    add_node(nid, kind=FLOATS[inner["env"]], label=label, number=numbers.get(label, ("?",))[0],
+                             at=m.start())
+            elif section_stack and nodes.get(section_stack[max(section_stack)], {}).get("pending") \
+                    and m.start() - nodes[section_stack[max(section_stack)]]["pending"] < 400:
+                old = section_stack[max(section_stack)]
+                node = nodes.pop(old)
+                node.update(id=nid, label=label)
+                node.pop("pending", None)
+                aux = numbers.get(label, (None,))[0]
+                if aux is not None:
+                    if aux != node["computed"]:
+                        mismatches.append(f"{key} {label}: aux {aux}, counted {node['computed']}")
+                    node["number"] = aux
+                nodes[nid] = node
+                alias[old] = nid
+                section_stack[max(section_stack)] = nid
+            else:
+                add_node(nid, kind="Label", label=label, number=numbers.get(label, ("?",))[0], at=m.start())
+        elif refs:
+            own, logical = owner()
+            for r in [x.strip() for x in refs.split(",")]:
+                fr = stack[-1] if stack else None
+                if fr and fr.get("skip_ref") == r and m.start() < fr["start"] + 300:
+                    continue
+                edges.append((own, f"{key}:{r}", "ref" if logical else "prose"))
+        elif sect:
+            if star:
+                continue
+            lvl = SECTIONS[sect]
+            sec[lvl - 1] += 1
+            for k in range(lvl, 3):
+                sec[k] = 0
+            if lvl == 1:
+                thm = 0
+            number = sec_name(lvl)
+            title = ""
+            if text[m.end():m.end() + 1] == "{":
+                end = balanced(text, m.end(), "{", "}")
+                title = re.sub(r"\s+", " ", text[m.end() + 1:end - 1]).strip() if end > 0 else ""
+            for deeper in [x for x in section_stack if x >= lvl]:
+                del section_stack[deeper]
+            sid = f"{key}:@sec-{hashlib.sha1(title.encode()).hexdigest()[:8]}"
+            kind = "Appendix" if appendix and lvl == 1 else "Section"
+            add_node(sid, kind=kind, level=lvl, number=number, computed=number, title=title,
+                     label=f"@{kind} {number}", pending=m.start(), at=m.start())
+            section_stack[lvl] = sid
+        elif appx:
+            appendix, sec[0] = True, 0
+        elif cite_keys:
+            for ck in [k.strip() for k in cite_keys.split(",")]:
+                other = CITE_KEYS.get(key, {}).get(ck)
+                if not other:
+                    continue
+                own, logical = owner()
+                # the optional argument comes last, so "\cite[Corollary~3.1]{KEY}" is read from it; without
+                # one, the words just before the \cite ("Theorem 2.4 of \cite{KEY}") are read
+                probe = text[max(0, m.start() - 80):m.start()] + " " + (cite_opt or "")
+                mm = re.search(r"(Theorem|Lemma|Proposition|Corollary|Definition|Remark|Example|Section)\s*~?\s*"
+                               r"(\d+(?:\.\d+)*|[A-E]\.\d+)(?:\s*\([a-z]\))?\s*(?:of|in)?\s*\]?\s*$", probe.strip())
+                cf, cl = src.where(m.start())
+                target = (("ref", other, mm.group(1), mm.group(2), f"{PAPERS[key]}/{cf}", cl)
+                          if mm else f"paper:{other}")
+                edges.append((own, target, "cite" if logical else "prose"))
+    for n in nodes.values():
+        n.pop("pending", None)
+    edges = [(alias.get(a, a), alias.get(b, b) if isinstance(b, str) else b, k) for a, b, k in edges]
+    return nodes, edges, mismatches
+
+
+def aux_numbers(aux: pathlib.Path) -> dict:
+    nums = {}
+    if not aux.exists():
+        return nums
+    for m in re.finditer(r"\\newlabel\{([^}]+)\}\{\{([^}]*)\}\{([^}]*)\}", aux.read_text(errors="replace")):
+        if m.group(1).endswith("@cref"):
+            continue
+        nums[m.group(1)] = (m.group(2), m.group(3))
+    return nums
+
+
+def build_paper(root: pathlib.Path, cache: pathlib.Path, key: str, no_build: bool) -> tuple[dict, str]:
+    pdir = root / PAPERS[key]
+    out = cache / "build" / key
+    aux = out / "build" / "main.aux"          # paper-check keeps the tectonic build in OUT/build/
+    src_hash = sha_files(list(pdir.glob("*.tex")) + list(pdir.glob("*.bib")))
+    stamp = out / "source.sha"
+    note = ""
+    fresh = aux.exists() and stamp.exists() and stamp.read_text().strip() == src_hash
+    if not fresh and not no_build:
+        out.mkdir(parents=True, exist_ok=True)
+        pc = TOOLS / "paper-check"
+        r = subprocess.run([str(pc), str(pdir), "--out", str(out), "--brief"], capture_output=True, text=True,
+                           timeout=600)
+        if aux.exists() and r.returncode in (0, 1):
+            stamp.write_text(src_hash)
+            if r.returncode == 1:
+                note = f"{key}: paper-check reports problems (numbers still read from its build)"
+        else:
+            note = f"{key}: paper-check build failed ({r.returncode}); numbers may be stale"
+    elif not fresh:
+        note = f"{key}: using an existing build without checking it is current (--no-build)"
+    return aux_numbers(aux), note
+
+
+# ------------------------------------------------------------------------------------------ lean
+
+# `import Lean` because a project without Mathlib does not bring in the elaborator API by itself
+LEAN_DUMP = r"""import Lean
+import @LIB@
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from do
+  let env ← getEnv
+  let mut proj : NameSet := {}
+  for i in [0:env.header.moduleNames.size] do
+    let mod := env.header.moduleNames[i]!
+    if (`@LIB@).isPrefixOf mod then
+      for n in env.header.moduleData[i]!.constNames do
+        proj := proj.insert n
+  let mut out : Array String := #[]
+  for i in [0:env.header.moduleNames.size] do
+    let mod := env.header.moduleNames[i]!
+    if (`@LIB@).isPrefixOf mod then
+      let imps := env.header.moduleData[i]!.imports.map (fun imp => toString imp.module)
+      out := out.push s!"CGMOD\t{mod}\t{String.intercalate "," imps.toList}"
+      for n in env.header.moduleData[i]!.constNames do
+        let some ci := env.find? n | continue
+        let kind := match ci with
+          | .thmInfo _ => "theorem" | .defnInfo _ => "def" | .axiomInfo _ => "axiom"
+          | .opaqueInfo _ => "opaque" | .inductInfo _ => "inductive" | .ctorInfo _ => "ctor"
+          | .recInfo _ => "rec" | .quotInfo _ => "quot"
+        let es : Array Expr := match ci.value? (allowOpaque := true) with
+          | some v => #[ci.type, v]
+          | none => #[ci.type]
+        let mut used : NameSet := {}
+        for e in es do
+          for u in e.getUsedConstants do
+            if proj.contains u && u != n then
+              used := used.insert u
+        let us := used.toList.map toString
+        out := out.push s!"CGCONST\t{mod}\t{kind}\t{n}\t{n.isInternal}\t{String.intercalate "," us}"
+  IO.println (String.intercalate "\n" out.toList)
+"""
+AUX_LAST = {"casesOn", "recOn", "brecOn", "binductionOn", "below", "ibelow", "noConfusion", "noConfusionType",
+            "injEq", "inj", "sizeOf_spec", "eq_def", "rec", "mk", "ext_iff", "induct", "mutual_induct"}
+
+
+def is_aux(name: str, kind: str, internal: bool) -> bool:
+    if internal or kind in ("ctor", "rec"):
+        return True
+    last = name.rsplit(".", 1)[-1]
+    return (last in AUX_LAST or last == "congr_simp" or re.fullmatch(r"(eq|match|proof|congr_eq)_\d+", last) is not None
+            or last.startswith("_"))
+
+
+def lean_dump(proj: pathlib.Path, lib: str, cache: pathlib.Path, no_build: bool) -> tuple[dict, str]:
+    """Modules and constants of the Lean library `lib` in the lake project `proj` (cached by source hash)."""
+    prog = LEAN_DUMP.replace("@LIB@", lib)
+    lib_path = lib.replace(".", "/")
+    files = (list((proj / lib_path).rglob("*.lean")) + [proj / f"{lib_path}.lean", proj / "lake-manifest.json",
+                                                         proj / "lakefile.toml", proj / "lakefile.lean"])
+    key = hashlib.sha256((sha_files(files) + prog).encode()).hexdigest()[:20]   # sources and metaprogram
+    out = cache / f"lean-{key}.json"
+    if out.exists():
+        return json.loads(out.read_text()), ""
+    if no_build:
+        old = sorted(cache.glob("lean-*.json"), key=lambda p: p.stat().st_mtime)
+        if old:
+            return json.loads(old[-1].read_text()), "Lean: using an older dump (--no-build)"
+        return {"modules": {}, "consts": {}}, "Lean: no dump available (--no-build)"
+    if not proj.is_dir():
+        return {"modules": {}, "consts": {}}, f"Lean: project folder {proj} not found"
+    lake = shutil.which("lake") or os.path.expanduser("~/.elan/bin/lake")
+    if not os.path.exists(lake):
+        return {"modules": {}, "consts": {}}, "Lean: lake not found (install elan)"
+    b = subprocess.run(["nice", lake, "build", lib], cwd=proj, capture_output=True, text=True, timeout=1800)
+    if b.returncode:
+        return {"modules": {}, "consts": {}}, f"Lean: lake build failed: {(b.stdout + b.stderr)[-400:]}"
+    with tempfile.NamedTemporaryFile("w", suffix=".lean", delete=False, dir=cache) as f:
+        f.write(prog)
+        tmp = f.name
+    try:
+        r = subprocess.run(["nice", lake, "env", "lean", tmp], cwd=proj, capture_output=True, text=True,
+                           timeout=1800)
+    finally:
+        os.unlink(tmp)
+    if r.returncode:
+        return {"modules": {}, "consts": {}}, f"Lean: metaprogram failed: {(r.stdout + r.stderr)[-600:]}"
+    mods, raw = {}, {}
+    for line in r.stdout.splitlines():
+        p = line.split("\t")
+        if p[0] == "CGMOD":
+            mods[p[1]] = [x for x in p[2].split(",") if x]
+        elif p[0] == "CGCONST" and len(p) >= 6:
+            raw[p[3]] = {"module": p[1], "kind": p[2], "internal": p[4] == "true",
+                         "uses": [x for x in p[5].split(",") if x]}
+    # collapse auxiliary constants: a public constant uses the public constants its auxiliaries use
+    consts = {}
+    for n, c in raw.items():
+        if is_aux(n, c["kind"], c["internal"]):
+            continue
+        seen, res, todo = set(), set(), list(c["uses"])
+        while todo:
+            u = todo.pop()
+            if u in seen or u == n:
+                continue
+            seen.add(u)
+            cu = raw.get(u)
+            if cu is None:
+                continue
+            if is_aux(u, cu["kind"], cu["internal"]):
+                todo.extend(cu["uses"])
+            else:
+                res.add(u)
+        consts[n] = {"module": c["module"], "kind": c["kind"], "uses": sorted(res)}
+    data = {"modules": mods, "consts": consts}
+    for old in cache.glob("lean-*.json"):
+        old.unlink()
+    out.write_text(json.dumps(data))
+    return data, ""
+
+
+# ----------------------------------------------------------------------------- ledger and README
+
+KIND_WORDS = {"theorem": "Theorem", "thm": "Theorem", "lemma": "Lemma", "proposition": "Proposition",
+              "prop": "Proposition", "corollary": "Corollary", "corollarie": "Corollary", "definition": "Definition",
+              "remark": "Remark", "example": "Example", "conjecture": "Conjecture", "section": "Section",
+              "table": "Table", "figure": "Figure", "appendix": "Appendix", "equation": "Equation"}
+
+
+def ref_re() -> re.Pattern:
+    """A reference to a printed number, with an optional prefix or word form naming the paper."""
+    return re.compile(
+        r"(?<![A-Za-z])(?:(" + WORD_ALT + r")\s+)?(Theorem|Lemma|Proposition|Corollar(?:y|ies)|Definition|Remark|Example|Conjecture"
+        r"|Section|Table|Figure|Appendix|Equation)s?\s+"
+        r"((?:[A-E](?:\.\d+)?(?![A-Za-z])|\d+(?:\.\d+)?)(?:\s*\([a-z]\))?"
+        r"(?:\s*(?:,|and|or|–|—|-|to)\s*(?:(?:" + PREFIX_ALT + r")\s+)?(?:[A-E](?:\.\d+)?(?![A-Za-z])|\d+(?:\.\d+)?)(?:\s*\([a-z]\))?)*)")
+
+
+REF_RE = ref_re()
+# words just before a number that make it something other than a paper reference
+# ("NOTES.md Section 5", "Problem 3", a referee's "Remark 2")
+NOT_PAPER = re.compile(r"([\w./-]+\.md|RESULTS|Problem|referee)\s*$")
+CODE_RE = re.compile(r"`([^`]+)`")
+
+
+def norm_ref_text(text: str) -> str:
+    text = re.sub(r"[Ee]quation\s+\((\d+(?:\.\d+)?)\)", r"Equation \1", text)
+    text = re.sub(r"(?<![A-Za-z])\((\d+\.\d+)\)", r"Equation \1", text)
+    for _ in range(3):  # drop parentheticals that are not part labels like (a)
+        text = re.sub(r"\((?![a-z]\))[^()]*\)", " ", text)
+    text = text.replace("§", "Section ")
+    return CODE_RE.sub(lambda c: f" {c.group(1)} " if re.search(r"\.(md|py|jsonl?|txt|cpp)$|/", c.group(1)) else " ",
+                       text)
+
+
+def extract_refs(text: str, default_paper: str) -> list[dict]:
+    """Paper references in a ledger/README cell: [{paper, kind, number, text}]."""
+    if not PAPERS:
+        return []
+    out = []
+    t = norm_ref_text(text)
+    for m in REF_RE.finditer(t):
+        if NOT_PAPER.search(t[max(0, m.start() - 16):m.start()]):
+            continue
+        word = (m.group(1) or "").lower()
+        paper = paper_of_word(m.group(1) or "", default_paper) if word else default_paper
+        kw = m.group(2).lower()
+        kind = KIND_WORDS["corollary" if kw.startswith("corollar") else kw]
+        items = re.findall(r"(" + PREFIX_ALT + r")?\s*([A-E](?:\.\d+)?(?![A-Za-z])|\d+(?:\.\d+)?)", m.group(3))
+        nums = [((pfx or paper), num) for pfx, num in items]
+        for a, b, c, d in re.findall(r"(\d+)\.(\d+)\s*[–—-]\s*(\d+)\.(\d+)", m.group(3)):  # 6.6–6.8
+            if a == c:
+                nums += [(paper, f"{a}.{k}") for k in range(int(b) + 1, int(d))]
+        for p, num in nums:
+            if re.fullmatch(r"[A-E]", num) and kind not in ("Theorem", "Appendix"):
+                continue
+            if kind in ("Theorem", "Lemma", "Proposition", "Corollary", "Definition", "Remark", "Example",
+                        "Conjecture", "Equation") and not re.fullmatch(r"\d+\.\d+|[A-E](?:\.\d+)?", num):
+                continue
+            if re.fullmatch(r"\d+(\.\d+)?", num) and int(num.split(".")[0]) == 0:
+                continue
+            out.append({"paper": p, "kind": kind, "number": num, "text": m.group(0).strip(),
+                        "explicit": bool(m.group(1)) or p != default_paper})
+    seen, uniq = set(), []
+    for r in out:
+        k = (r["paper"], r["kind"], r["number"])
+        if k not in seen:
+            seen.add(k)
+            uniq.append(r)
+    return uniq
+
+
+def lean_names_in(text: str) -> list[str]:
+    """Lean names in code spans; a bare name inherits the module prefix of the first dotted one."""
+    names, prefix = [], None
+    for chunk in re.split(r";", text):
+        prefix = None
+        for c in CODE_RE.findall(chunk):
+            c = c.strip()
+            if not re.fullmatch(r"[A-Za-z_][\w'.*]*", c) or c.endswith((".py", ".md", ".lean", ".json", ".jsonl", ".txt")):
+                continue
+            if "." in c:
+                prefix = c.split(".")[0]
+                names.append(c)
+            else:
+                names.append(f"{prefix}.{c}" if prefix else c)
+    return names
+
+
+def scripts_in(text: str) -> list[str]:
+    return [c for c in CODE_RE.findall(text) if "/" in c or re.search(r"\.(py|jsonl?|md|txt|cpp|sh)$", c)]
+
+
+def md_rows(path: pathlib.Path, rel: str):
+    """Table rows and bullet lines of a markdown file: (id, line, cells, heading)."""
+    heading, header_next = "", False
+    if not path.exists():
+        return
+    lines = path.read_text(errors="replace").splitlines()
+    for n, line in enumerate(lines, 1):
+        s = line.strip()
+        if s.startswith("#"):
+            heading = s.lstrip("#").strip()
+            continue
+        if s.startswith("|"):
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            if all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
+                continue
+            prev = lines[n - 2].strip() if n >= 2 else ""
+            nxt = lines[n].strip() if n < len(lines) else ""
+            if not prev.startswith("|") and re.fullmatch(r"\|[\s|:-]+\|?", nxt or "x"):
+                continue  # header row
+            yield f"{rel}:L{n}", n, cells, heading
+        elif s.startswith(("- ", "* ")) and re.search(r"\b(" + PREFIX_ALT + r")\b", s):
+            yield f"{rel}:L{n}", n, [s[2:]], heading
+
+
+def default_paper_for(cells: list[str], heading: str) -> str:
+    first = cells[0] if cells else ""
+    if first in PAPERS:
+        return first
+    named = [k for k in PAPERS if re.search("|".join(PAPER_WORDS.get(k) or ["(?!)"]), heading, re.I)]
+    if len(named) == 1:
+        return named[0]
+    return DEFAULT_PAPER
+
+
+# ----------------------------------------------------------------------------------------- graph
+
+class Graph:
+    def __init__(self, root: pathlib.Path, cache: pathlib.Path, no_build: bool = False, lean_json: str | None = None,
+                 skip_lean: bool = False, lean_dir: pathlib.Path | None = None, lean_lib: str = "",
+                 ledger: pathlib.Path | None = None):
+        """root: the research root R; lean_dir/lean_lib: the lake project and its root module (None/"" when
+        there is no Lean project); ledger: the claims ledger."""
+        self.root, self.cache = root, cache
+        self.lean_dir, self.lib, self.ledger = lean_dir, lean_lib, ledger
+        # Lean names in the ledger are looked up only when there is a Lean project (or a dump to read)
+        self.has_lean = lean_dir is not None or bool(lean_json)
+        cache.mkdir(parents=True, exist_ok=True)
+        self.nodes: dict[str, dict] = {}
+        self.edges: set[tuple[str, str, str]] = set()
+        self.notes: list[str] = []
+        self.refs: list[dict] = []        # references found in ledger/README/docstrings
+        self.lean_cited: list[dict] = []  # Lean names cited in ledger/README
+        t0 = time.time()
+        # papers and Lean in parallel
+        import concurrent.futures as cf
+        with cf.ThreadPoolExecutor(3) as ex:
+            fut_p = {k: ex.submit(build_paper, root, cache, k, no_build) for k in PAPERS}
+            if lean_json:
+                lean = json.loads(pathlib.Path(lean_json).read_text())
+            elif skip_lean or lean_dir is None or not lean_lib:
+                lean = {"modules": {}, "consts": {}}
+            else:
+                lean, note = lean_dump(lean_dir, lean_lib, cache, no_build)
+                if note:
+                    self.notes.append(note)
+            nums = {}
+            for k, f in fut_p.items():
+                nums[k], note = f.result()
+                if note:
+                    self.notes.append(note)
+        self.numbers = nums
+        cross: list[tuple] = []
+        for k in PAPERS:
+            self.nodes[f"paper:{k}"] = {"id": f"paper:{k}", "type": "paper", "paper": k, "kind": "Paper",
+                                        "number": "", "label": k}
+            if (root / PAPERS[k] / "main.tex").exists():
+                n, e, mism = parse_paper(k, root, nums[k])
+                if mism:
+                    self.notes.append(f"{k}: counted numbers disagree with the .aux for {len(mism)} label(s), "
+                                      f"e.g. {mism[0]}; numbers of unlabelled results may be off")
+                self.nodes.update(n)
+                for s, d, t in e:
+                    if isinstance(d, tuple):
+                        cross.append((s, d, t))     # resolved once every paper is parsed
+                    elif s and d:
+                        self.edges.add((s, d, t))
+        for s, d, t in cross:
+            kind = KIND_WORDS[d[2].lower()]
+            hits, status = self.resolve_number(d[1], kind, d[3])
+            self.edges.add((s, hits[0] if len(hits) == 1 and status == "ok" else f"paper:{d[1]}", t))
+            # a numbered citation of another paper is pinned and drift-checked like a ledger reference
+            self.refs.append({"paper": d[1], "kind": kind, "number": d[3], "text": f"\\cite {d[2]} {d[3]}",
+                              "explicit": True, "source": s, "resolved_paper": d[1], "file": d[4], "line": d[5],
+                              "status": status, "hits": hits,
+                              "key": f"{d[4]}::cite::{s}::{d[1]} {kind} {d[3]}"})
+        self._lean(lean)
+        self._markdown()
+        self._docstrings()
+        self.seconds = round(time.time() - t0, 1)
+
+    # -- lean
+    def _lean(self, lean: dict):
+        self.lean = lean
+        if not self.lib and lean.get("modules"):       # a dump given without a Lean project: its root module
+            self.lib = min(lean["modules"]).split(".")[0]
+        for mod, imps in lean.get("modules", {}).items():
+            self.nodes[f"mod:{mod}"] = {"id": f"mod:{mod}", "type": "module", "kind": "Module", "label": mod}
+            for i in imps:
+                if self.lib and i.startswith(self.lib):
+                    self.edges.add((f"mod:{mod}", f"mod:{i}", "imports"))
+        self.by_suffix: dict[str, list[str]] = defaultdict(list)
+        for n, c in lean.get("consts", {}).items():
+            self.nodes[f"lean:{n}"] = {"id": f"lean:{n}", "type": "lean", "kind": c["kind"], "label": n,
+                                       "module": c["module"]}
+            parts = n.split(".")
+            for i in range(len(parts)):
+                self.by_suffix[".".join(parts[i:])].append(n)
+            for u in c["uses"]:
+                self.edges.add((f"lean:{n}", f"lean:{u}", "uses"))
+
+    def resolve_lean(self, name: str, module_hint: str | None = None) -> list[str]:
+        if self.lib and f"mod:{self.lib}.{name}" in self.nodes:
+            return [f"mod:{self.lib}.{name}"]
+        if "*" in name:
+            rx = re.compile("^" + re.escape(name).replace(r"\*", r"[\w'.]*") + "$")
+            return sorted(f"lean:{full}" for s, fulls in self.by_suffix.items() if rx.match(s) for full in fulls)
+        hits = list(dict.fromkeys(self.by_suffix.get(name, [])))
+        if not hits and "." in name:
+            mod, short = name.split(".", 1)
+            # Module.name where Module is the file but not a namespace, then the bare name anywhere
+            hits = [h for h in self.by_suffix.get(short, [])
+                    if self.nodes[f"lean:{h}"].get("module", "").endswith("." + mod)] \
+                or list(dict.fromkeys(self.by_suffix.get(short, [])))
+        if len(hits) > 1 and module_hint:
+            narrowed = [h for h in hits if self.nodes[f"lean:{h}"].get("module", "").endswith("." + module_hint)]
+            hits = narrowed or hits
+        return [f"lean:{h}" for h in hits]
+
+    # -- references to printed numbers
+    def resolve_number(self, paper: str, kind: str | None, number: str) -> tuple[list[str], str]:
+        """Labels of `paper` whose current number is `number` (and kind, if given)."""
+        cands = [n for n in self.nodes.values() if n.get("type") == "label" and n["paper"] == paper
+                 and n.get("number") == number]
+        if kind is None:
+            pref = [n for n in cands if n["kind"] not in ("Section", "Appendix", "Equation", "Table", "Figure",
+                                                          "Label")]
+            cands = pref or cands
+            return [n["id"] for n in cands], "ok" if cands else "missing"
+        if kind == "Section":
+            ok = [n for n in cands if n["kind"] in ("Section", "Appendix")]
+        else:
+            ok = [n for n in cands if n["kind"] == kind]
+        if ok:
+            return [n["id"] for n in ok], "ok"
+        if cands:
+            return [n["id"] for n in cands], "kind-mismatch"
+        return [], "missing"
+
+    def resolve_ref(self, r: dict) -> tuple[list[str], str, str]:
+        """Resolve a reference; one written without a paper prefix that fails in its default paper but fits
+        another paper exactly is read as that paper's."""
+        hits, status = self.resolve_number(r["paper"], r["kind"], r["number"])
+        if status == "missing" and not r.get("explicit"):   # only when the default paper has no such number
+            for other in PAPERS:        # the first other paper that fits exactly
+                if other == r["paper"]:
+                    continue
+                h2, s2 = self.resolve_number(other, r["kind"], r["number"])
+                if s2 == "ok" and len(h2) == 1:
+                    return h2, s2, other
+        return hits, status, r["paper"]
+
+    def rel(self, path: pathlib.Path) -> str:
+        """`path` relative to R, for node ids and messages."""
+        try:
+            return os.path.relpath(path, self.root)
+        except ValueError:
+            return str(path)
+
+    def readme(self) -> pathlib.Path | None:
+        """The Lean README: <lean project>/README.md, if there is one."""
+        p = self.lean_dir / "README.md" if self.lean_dir is not None else None
+        return p if p is not None and p.is_file() else None
+
+    def _markdown(self):
+        sources = []
+        if self.ledger is not None:
+            sources.append((self.ledger, self.rel(self.ledger), "ledger"))
+        if self.readme():
+            sources.append((self.readme(), self.rel(self.readme()), "readme"))
+        for path, rel, typ in sources:
+            for rid, line, cells, heading in md_rows(path, rel):
+                text = " | ".join(cells)
+                paper = default_paper_for(cells, heading)
+                node = {"id": rid, "type": typ, "kind": "Ledger row" if typ == "ledger" else "README row",
+                        "label": rid, "line": line, "file": rel, "text": text[:240], "heading": heading}
+                self.nodes[rid] = node
+                ref_cells = cells if typ == "ledger" else cells[:2] if len(cells) >= 3 else cells
+                file_row = typ == "readme" and re.search(r"\.lean`?$", cells[0] or "") is not None
+                if file_row:
+                    ref_cells = cells[1:]
+                rowkey = re.sub(r"\s+", " ", " | ".join(cells[:2]))[:160]
+                refs = []
+                for c in ref_cells:
+                    refs += extract_refs(c, paper)
+                labels = []
+                for r in refs:
+                    hits, status, used_paper = self.resolve_ref(r)
+                    rec = dict(r, source=rid, resolved_paper=used_paper, file=rel, line=line, status=status, hits=hits,
+                               key=f"{rel}::{rowkey}::{r['paper']} {r['kind']} {r['number']}")
+                    self.refs.append(rec)
+                    if status == "ok" and len(hits) == 1:
+                        labels.append(hits[0])
+                        self.edges.add((rid, hits[0], "checks"))
+                # equivalences "A Theorem 3.2 = B Theorem 1.1"
+                for c in cells:
+                    if "=" in c:
+                        sides = [extract_refs(s, paper) for s in c.split("=")]
+                        if len(sides) == 2 and sides[0] and sides[1]:
+                            a, _ = self.resolve_number(sides[0][-1]["paper"], sides[0][-1]["kind"], sides[0][-1]["number"])
+                            b, _ = self.resolve_number(sides[1][0]["paper"], sides[1][0]["kind"], sides[1][0]["number"])
+                            if len(a) == 1 and len(b) == 1:
+                                self.edges.add((a[0], b[0], "same"))
+                                self.edges.add((b[0], a[0], "same"))
+                # Lean names
+                lean_cells = cells[2:] if typ == "readme" and len(cells) >= 3 else cells
+                if file_row:
+                    for f in re.findall(r"`?(\w+)\.lean`?", cells[0]):
+                        mid = f"mod:{self.lib}.{f}"
+                        self.edges.add((rid, mid, "checks"))
+                        for lab in labels:
+                            self.edges.add((mid, lab, "formalizes"))
+                names = lean_names_in(" ".join(lean_cells)) if self.has_lean else []
+                mods = [self.nodes[h[0]].get("module", "").split(".")[-1] for h in
+                        (self.resolve_lean(n) for n in names) if len(h) == 1 and h[0].startswith("lean:")]
+                hint = max(set(mods), key=mods.count) if mods else None
+                for name in names:
+                    hits = self.resolve_lean(name, hint)
+                    self.lean_cited.append({"name": name, "source": rid, "file": rel, "line": line, "hits": hits})
+                    for h in hits:
+                        self.edges.add((rid, h, "checks"))
+                        for lab in labels:
+                            self.edges.add((h, lab, "formalizes"))
+                for s in scripts_in(" ".join(cells)):
+                    sid = f"script:{s}"
+                    self.nodes.setdefault(sid, {"id": sid, "type": "script", "kind": "Script", "label": s})
+                    self.edges.add((rid, sid, "checks"))
+
+    def _docstrings(self):
+        """Paper numbers cited in Lean docstrings (drift check only)."""
+        if self.lean_dir is None or not self.lib:
+            return
+        proj = self.lean_dir / self.lib.replace(".", "/")
+        readme_paper = {}
+        for rid, _, cells, _ in (md_rows(self.readme(), "x") if self.readme() else ()):
+            if cells and re.search(r"\.lean`?$", cells[0]):
+                papers = set(re.findall(r"\b(" + PREFIX_ALT + r")\b", " ".join(cells[1:])))
+                for f in re.findall(r"(\w+)\.lean", cells[0]):
+                    readme_paper[f] = papers.pop() if len(papers) == 1 else DEFAULT_PAPER
+        for f in sorted(proj.rglob("*.lean")):
+            text = f.read_text(errors="replace")
+            mod = f.stem
+            for m in re.finditer(r"/--(.*?)-/\s*(?:@\[[^\]]*\]\s*)?(?:private\s+|protected\s+|noncomputable\s+)*"
+                                 r"(theorem|lemma|def|abbrev|structure|inductive|instance)\s+([^\s:({\[]+)?", text, re.S):
+                doc, decl = m.group(1), m.group(3) or "?"
+                refs = extract_refs(doc, readme_paper.get(mod, DEFAULT_PAPER))
+                if not refs:
+                    continue
+                line = text.count("\n", 0, m.start()) + 1
+                rel = self.rel(f)
+                did = f"doc:{mod}.{decl}"
+                self.nodes[did] = {"id": did, "type": "docstring", "kind": "Docstring", "label": f"{mod}.{decl}",
+                                   "file": rel, "line": line}
+                for h in self.resolve_lean(decl, mod)[:1]:
+                    self.edges.add((did, h, "checks"))
+                for r in refs:
+                    hits, status, used_paper = self.resolve_ref(r)
+                    self.refs.append(dict(r, source=did, resolved_paper=used_paper, file=rel, line=line, status=status, hits=hits,
+                                          key=f"{rel}::{mod}.{decl}::{r['paper']} {r['kind']} {r['number']}"))
+                    if status == "ok" and len(hits) == 1:
+                        self.edges.add((did, hits[0], "checks"))
+
+    # -- queries
+    def out_edges(self):
+        d = defaultdict(list)
+        for s, t, k in self.edges:
+            d[s].append((t, k))
+        return d
+
+    def in_edges(self):
+        d = defaultdict(list)
+        for s, t, k in self.edges:
+            d[t].append((s, k))
+        return d
+
+    def find(self, x: str) -> list[str]:
+        x = x.strip()
+        if x in self.nodes:
+            return [x]
+        m = re.fullmatch(r"(" + PREFIX_ALT + r"):(.+)", x)
+        if m and f"{m.group(1)}:{m.group(2)}" in self.nodes:
+            return [x]
+        hits = [nid for nid, n in self.nodes.items() if n.get("type") == "label" and n["label"] == x]
+        if hits:
+            return hits
+        m = re.fullmatch(r"(" + PREFIX_ALT + r")\s+(?:(Theorem|Lemma|Proposition|Corollary|Definition|Remark|Example|Conjecture|"
+                         r"Section|Table|Figure|Appendix|Equation)\s+)?\(?([0-9A-E][0-9.]*)\)?(?:\s*\([a-z]\))?", x, re.I)
+        if m:
+            kind = KIND_WORDS[m.group(2).lower()] if m.group(2) else ("Equation" if x.rstrip().endswith(")") and
+                                                                        "(" in x.split()[-1] else None)
+            paper = m.group(1) if m.group(1) in PAPERS else next(k for k in PAPERS if k.lower() == m.group(1).lower())
+            hits, _ = self.resolve_number(paper, kind, m.group(3))
+            return hits
+        return self.resolve_lean(x)
+
+    def closure(self, start: list[str], forward: bool, kinds=LOGICAL) -> dict[str, tuple[str, str]]:
+        adj = self.out_edges() if forward else self.in_edges()
+        seen: dict[str, tuple[str, str]] = {}
+        q = deque(start)
+        while q:
+            cur = q.popleft()
+            for nxt, k in adj.get(cur, []):
+                if k not in kinds or nxt in seen or nxt in start:
+                    continue
+                seen[nxt] = (cur, k)
+                q.append(nxt)
+        return seen
+
+    def describe(self, nid: str) -> str:
+        n = self.nodes.get(nid, {"label": nid, "kind": "?"})
+        t = n.get("type")
+        if t == "label":
+            num = n.get("number", "?")
+            title = f" [{n['title']}]" if n.get("title") else ""
+            num_txt = f"({num})" if n["kind"] == "Equation" else num
+            lab = "unlabelled" if n["label"].startswith("@") else n["label"]
+            return f"{n['paper']} {n['kind']} {num_txt}{title}  ({lab}, {n['file']}:{n['line']})"
+        if t == "lean":
+            return f"{n['label']}  [{n['kind']}, {n.get('module', '')}]"
+        if t in ("ledger", "readme"):
+            return f"{n['file']}:{n['line']}  {n['text'][:110]}"
+        if t == "docstring":
+            return f"docstring of {n['label']} ({n['file']}:{n['line']})"
+        return f"{n.get('kind', '')} {n.get('label', nid)}"
+
+
+# ------------------------------------------------------------------------------------- commands
+
+def sort_key(g: Graph, nid: str):
+    n = g.nodes.get(nid, {})
+    num = n.get("number", "") or ""
+    parts = [int(x) if x.isdigit() else ord(x[0]) - 1000 for x in re.split(r"[.]", num) if x]
+    return (n.get("paper", ""), parts, n.get("label", nid))
+
+
+def print_groups(g: Graph, ids, header: str):
+    groups = defaultdict(list)
+    for i in ids:
+        n = g.nodes.get(i, {})
+        t = n.get("type", "?")
+        if t == "label":
+            groups[f"{n['paper']} paper"].append(i)
+        elif t == "lean":
+            if n.get("kind") in ("theorem",):
+                groups["Lean theorems"].append(i)
+            else:
+                groups["Lean definitions"].append(i)
+        elif t == "module":
+            groups["Lean modules"].append(i)
+        elif t in ("ledger", "readme", "docstring", "script", "paper"):
+            groups[{"ledger": "Ledger rows", "readme": "README rows", "docstring": "Lean docstrings",
+                    "script": "Scripts", "paper": "Papers"}[t]].append(i)
+    print(header)
+    order = [f"{k} paper" for k in PAPERS] + ["Papers", "Lean theorems", "Lean definitions", "Lean modules",
+                                              "Ledger rows", "README rows", "Lean docstrings", "Scripts"]
+    for gname in order:
+        items = groups.get(gname)
+        if not items:
+            continue
+        items = sorted(set(items), key=lambda i: sort_key(g, i))
+        print(f"\n{gname} ({len(items)}):")
+        for i in items:
+            print("  " + g.describe(i))
+
+
+def cmd_deps(g: Graph, a) -> int:
+    start = g.find(a.x)
+    if not start:
+        print(f"claimgraph: nothing called {a.x!r}", file=sys.stderr)
+        return 1
+    clo = g.closure(start, forward=True, kinds=LOGICAL - {"formalizes"})
+    formal = set()
+    inn = g.in_edges()
+    for nid in list(start) + list(clo):
+        for s, k in inn.get(nid, []):
+            if k == "formalizes":
+                formal.add(s)
+    if a.json:
+        print(json.dumps({"x": start, "deps": sorted(clo), "formalised_by": sorted(formal)}, indent=1))
+        return 0
+    for s in start:
+        print("X = " + g.describe(s))
+    print_groups(g, clo, f"\n{a.x} rests on {len(clo)} item(s):")
+    if formal:
+        print_groups(g, formal, "\nFormalised in Lean by (for X and its dependencies):")
+    return 0
+
+
+def cmd_impact(g: Graph, a) -> int:
+    start = g.find(a.x)
+    if not start:
+        print(f"claimgraph: nothing called {a.x!r}", file=sys.stderr)
+        return 1
+    clo = g.closure(start, forward=False, kinds=LOGICAL)
+    affected = set(start) | set(clo)
+    inn = g.in_edges()
+    rows, mentions = set(), set()
+    for nid in affected:
+        for s, k in inn.get(nid, []):
+            if k == "checks":
+                rows.add(s)
+            elif k == "prose":
+                mentions.add(s)
+    if a.json:
+        print(json.dumps({"x": start, "impact": sorted(clo), "rows": sorted(rows), "mentioned_in": sorted(mentions)},
+                         indent=1))
+        return 0
+    for s in start:
+        print("X = " + g.describe(s))
+    print_groups(g, list(clo) + list(rows), f"\n{len(clo)} item(s) rest on {a.x}, and {len(rows)} ledger/README/"
+                                            "docstring entries cite it or them:")
+    if mentions:
+        print_groups(g, mentions, "\nSections whose running text cites these (not followed further):")
+    return 0
+
+
+def load_pins(path: pathlib.Path) -> dict:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def cmd_check(g: Graph, a) -> int:
+    t0 = time.time()
+    pins_path = pathlib.Path(a.pins) if a.pins else a.default_pins
+    pins = load_pins(pins_path)
+    problems, new_pins, unpinned = [], {}, 0
+    for r in g.refs:
+        where = f"{r['file']}:{r['line']}"
+        cite = f"{r['paper']} {r['kind']} {r['number']}"
+        if not r.get("explicit") and r["status"] != "ok":
+            cite += f" (written without a paper prefix; read as {r['paper']})"
+        if r["status"] == "missing":
+            problems.append(f"{where}: cites {cite}, which does not exist in the current build")
+            continue
+        if r["status"] == "kind-mismatch":
+            now = ", ".join(g.describe(h) for h in r["hits"])
+            problems.append(f"{where}: cites {cite}, but {r['paper']} {r['number']} is now {now}")
+            continue
+        if len(r["hits"]) != 1:
+            problems.append(f"{where}: cites {cite}, which is ambiguous: {r['hits']}")
+            continue
+        node = g.nodes[r["hits"][0]]
+        pinned = pins.get(r["key"])
+        if pinned is None:
+            unpinned += 1
+        elif pinned["id"] != node["id"]:
+            old = g.nodes.get(pinned["id"])
+            old_txt = (f"{old['paper']} {old['kind']} {old['number']}" if old else "no longer in the paper")
+            problems.append(f"{where}: cites {cite}. When accepted ({pinned.get('accepted', '?')}) that meant "
+                            f"{pinned['id']} (then {pinned.get('number', '?')}), which is now {old_txt}; "
+                            f"{r['number']} now names {node['id']}. Update the reference, or rerun "
+                            "`check --accept --force` if it was meant to move.")
+        new_pins[r["key"]] = {"id": node["id"], "number": r["number"], "accepted": time.strftime("%Y-%m-%d")}
+    missing_lean, ambiguous = [], []
+    for c in g.lean_cited:
+        if not c["hits"]:
+            missing_lean.append(f"{c['file']}:{c['line']}: Lean name `{c['name']}` not found in the project")
+        elif len(c["hits"]) > 1 and "*" not in c["name"]:
+            ambiguous.append(f"{c['file']}:{c['line']}: `{c['name']}` could be "
+                             + ", ".join(h[5:] for h in c["hits"][:4]))
+    # labels never referenced (by the papers, the ledger, the README or docstrings)
+    inn = g.in_edges()
+    unref = [n for n in g.nodes.values() if n.get("type") == "label" and not n["label"].startswith("@") and not any(
+        k in ("ref", "prose", "cite", "checks", "same") for _, k in inn.get(n["id"], []))]
+    # Lean theorems used by no claim
+    cited = {h for c in g.lean_cited for h in c["hits"]}
+    used = set(cited) | set(g.closure(list(cited), forward=True, kinds={"uses"}))
+    unused = sorted(n["label"] for n in g.nodes.values() if n.get("type") == "lean" and n["kind"] == "theorem"
+                    and n["id"] not in used)
+    if a.accept:
+        # never pin a reference that is currently a problem
+        bad = {r["key"] for r in g.refs if r["status"] != "ok" or len(r["hits"]) != 1}
+        keep = {}
+        for k, v in new_pins.items():
+            if k in pins and pins[k]["id"] != v["id"] and not a.force:
+                keep[k] = pins[k]          # a drifted reference keeps its old pin, so it stays flagged
+            elif k not in bad:
+                keep[k] = v
+        for k, v in pins.items():          # pins of references that are currently broken are kept too
+            if k in bad and k not in keep:
+                keep[k] = v
+        pins_path.parent.mkdir(parents=True, exist_ok=True)
+        pins_path.write_text(json.dumps(dict(sorted(keep.items())), indent=1) + "\n")
+    # report
+    drift = problems + missing_lean
+    if a.json:
+        print(json.dumps({"drift": problems, "lean_names": missing_lean, "ambiguous_lean_names": ambiguous, "unreferenced_labels":
+                          [g.describe(n["id"]) for n in unref], "lean_theorems_unused": unused,
+                          "unpinned_references": unpinned, "references_checked": len(g.refs),
+                          "notes": g.notes, "seconds": round(g.seconds + time.time() - t0, 1)}, indent=1))
+        return 1 if drift else 0
+    print(f"claimgraph check: {len(g.refs)} paper references in the ledger, README and Lean docstrings; "
+          f"{len(g.lean_cited)} Lean names cited; {sum(1 for n in g.nodes.values() if n.get('type') == 'label')} "
+          f"labels; {sum(1 for n in g.nodes.values() if n.get('type') == 'lean')} Lean constants.")
+    for note in g.notes:
+        print(f"note: {note}")
+    print(f"\nDRIFT ({len(problems)}):" if problems else "\nDrift: none")
+    for p in problems:
+        print("  " + p)
+    print(f"\nLean names cited but not found ({len(missing_lean)}):" if missing_lean else "Lean names: all found")
+    for p in missing_lean:
+        print("  " + p)
+    if ambiguous:
+        print(f"Lean names that match several constants ({len(ambiguous)}; not drift, but worth a full name):")
+        for p in ambiguous:
+            print("  " + p)
+    if unpinned and not a.accept:
+        print(f"\n{unpinned} reference(s) are not pinned yet (run `claimgraph check --accept` once they are right).")
+    if a.accept:
+        print(f"\npinned {len(keep)} reference(s) in {pins_path}")
+    print(f"\nLabels never referenced ({len(unref)}):")
+    for n in sorted(unref, key=lambda n: sort_key(g, n["id"]))[: (None if a.verbose else 25)]:
+        print("  " + g.describe(n["id"]))
+    if len(unref) > 25 and not a.verbose:
+        print(f"  ... and {len(unref) - 25} more (--verbose)")
+    by_mod = defaultdict(list)
+    for u in unused:
+        by_mod[g.nodes[f"lean:{u}"].get("module", "?")].append(u)
+    print(f"\nLean theorems used by no claim ({len(unused)}; neither cited in the ledger/README nor used by a cited one):")
+    for mod in sorted(by_mod):
+        names = by_mod[mod]
+        shown = names if a.verbose else names[:6]
+        print(f"  {mod} ({len(names)}): " + ", ".join(x.split(".")[-1] for x in shown)
+              + ("" if len(shown) == len(names) else ", ..."))
+    print(f"\n({round(g.seconds + time.time() - t0, 1)} s)")
+    return 1 if drift else 0
+
+
+def cmd_export(g: Graph, a) -> int:
+    if a.dot:
+        print("digraph claims {\n  rankdir=LR;")
+        for nid, n in g.nodes.items():
+            if n.get("type") in ("label", "lean", "paper", "module"):
+                lab = g.describe(nid).split("  (")[0].replace('"', "'")
+                print(f'  "{nid}" [label="{lab}"];')
+        for s, t, k in sorted(g.edges):
+            if k in LOGICAL or k == "imports":
+                print(f'  "{s}" -> "{t}" [label="{k}"];')
+        print("}")
+        return 0
+    print(json.dumps({"nodes": g.nodes, "edges": sorted(g.edges), "notes": g.notes}, indent=1, default=str))
+    return 0
+
+
+def cmd_show(g: Graph, a) -> int:
+    hits = g.find(a.x)
+    if not hits:
+        print(f"claimgraph: nothing called {a.x!r}", file=sys.stderr)
+        return 1
+    out, inn = g.out_edges(), g.in_edges()
+    for h in hits:
+        print(g.describe(h))
+        for t, k in sorted(out.get(h, [])):
+            print(f"  -> [{k}] {g.describe(t)}")
+        for s, k in sorted(inn.get(h, [])):
+            print(f"  <- [{k}] {g.describe(s)}")
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--root", help="look for research.toml at or above this folder instead of the working "
+                                  "directory (wins over RESEARCH_CONFIG)")
+    p.add_argument("--cache", help="cache folder (default R/.research/cache/claimgraph)")
+    p.add_argument("--no-build", action="store_true", help="use cached builds; do not run paper-check or Lean")
+    p.add_argument("--lean-json", help="use this Lean dump instead of running Lean (tests)")
+    p.add_argument("--no-lean", action="store_true", help="leave the Lean project out")
+    s = p.add_subparsers(dest="action", required=True)
+    for name in ("deps", "impact", "show"):
+        q = s.add_parser(name)
+        q.add_argument("x")
+        q.add_argument("--json", action="store_true")
+    c = s.add_parser("check")
+    c.add_argument("--accept", action="store_true", help="pin the current reading of every reference")
+    c.add_argument("--force", action="store_true", help="with --accept, also re-pin references that drifted")
+    c.add_argument("--pins", help="pin file (default R/.research/claimgraph.pins.json)")
+    c.add_argument("--json", action="store_true")
+    c.add_argument("--verbose", action="store_true")
+    e = s.add_parser("export")
+    e.add_argument("--json", action="store_true")
+    e.add_argument("--dot", action="store_true")
+    a = p.parse_args()
+    if a.root:
+        os.environ.pop("RESEARCH_CONFIG", None)
+    try:
+        cfg = rhconfig.load(a.root, require=True)
+        configure(cfg.papers, {k: cfg.rel(d) for k, d in cfg.paper_dirs().items()})
+    except rhconfig.ConfigError as ex:
+        env = os.environ.get("RESEARCH_CONFIG")
+        extra = f" (RESEARCH_CONFIG={env} is not a file)" if env and not os.path.isfile(env) else ""
+        print(f"claimgraph: {ex}{extra}", file=sys.stderr)
+        return 2
+    root = cfg.root
+    cache = pathlib.Path(a.cache).resolve() if a.cache else cfg.cache_dir("claimgraph")
+    a.default_pins = cfg.state_dir() / "claimgraph.pins.json"
+    ledger = cfg.path("ledger")
+    try:
+        g = Graph(root, cache, no_build=a.no_build, lean_json=a.lean_json, skip_lean=a.no_lean,
+                  lean_dir=cfg.path("lean"), lean_lib=cfg.lean_library(), ledger=ledger)
+    except subprocess.TimeoutExpired as ex:
+        print(f"claimgraph: build timed out: {ex}", file=sys.stderr)
+        return 2
+    return {"deps": cmd_deps, "impact": cmd_impact, "check": cmd_check, "export": cmd_export,
+            "show": cmd_show}[a.action](g, a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
