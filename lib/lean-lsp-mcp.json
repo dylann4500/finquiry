@@ -1,0 +1,13 @@
+{
+  "_comment": "How lean-lsp (and research-init's .mcp.json entry) start lean-lsp-mcp. The tools that would send proof goals to remote servers are disabled; the two remote search tools carry a privacy warning.",
+  "version": "0.33.0",
+  "args": [
+    "--disable-tools",
+    "lean_hammer_premise,lean_leanfinder,lean_build",
+    "--tool-descriptions",
+    "{\"lean_loogle\": \"Search Mathlib by type signature, constant or name substring via loogle.lean-lang.org (a remote service, rate-limited). PRIVACY: the query leaves this machine. Use only Mathlib/Lean names and generic type patterns, never this project's own definitions or names, and nothing the project's hard rules call private. For a name you can also use lean_local_search (offline). Examples: `Real.sin`, `\\\"comm\\\"`, `(?a → ?b) → List ?a → List ?b`, `_ * (_ ^ _)`, `|- _ < _ → _ + 1 < _ + 1`\", \"lean_leansearch\": \"Search Mathlib via leansearch.net using natural language (a remote service). PRIVACY: the query leaves this machine. Describe only generic mathematics (for example \\\"maximum weight spanning forest\\\", \\\"rank of a matrix over a field\\\"), never this project's definitions or names, and nothing the project's hard rules call private. Examples: \\\"sum of two even numbers is even\\\", \\\"Cauchy-Schwarz inequality\\\", \\\"{f : A → B} (hf : Injective f) : ∃ g, LeftInverse g f\\\"\"}"
+  ],
+  "env": {
+    "LEAN_LOG_LEVEL": "NONE"
+  }
+}

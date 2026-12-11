@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""lean-lsp: the Lean language server from the shell (lean-lsp-mcp, kept warm by mcp-shim).
+
+    lean-lsp goal FILE LINE [COL]          proof state before/after the tactic on LINE (1-based)
+    lean-lsp diag FILE                     errors and warnings, without a full compile
+    lean-lsp try FILE LINE 'tac1' 'tac2'   try tactics at LINE (lean_multi_attempt), report each
+    lean-lsp search QUERY                  OFFLINE name search over the project, core and Mathlib
+    lean-lsp loogle QUERY                  REMOTE loogle.lean-lang.org: generic Mathlib names/types only
+    lean-lsp hover FILE LINE COL | outline FILE | tool NAME '{json}' | tools | stop
+
+For agents without the `mcp__lean-lsp__*` tools (Bash-only subagents, headless runs). The first call
+starts lean-lsp-mcp (the version and options in lib/lean-lsp-mcp.json: the tools that send proof goals
+to remote servers are disabled) behind mcp-shim, in the Lean project that research.toml names
+([lean].project), one server per project. The first goal on a file takes about 30 s while `lake serve`
+elaborates it; later ones are fast. FILE may be relative to the current folder. Privacy: only `loogle`
+leaves the machine; never put project names or private terms in it.
+"""
+import hashlib, json, os, pathlib, shutil, subprocess, sys
+TOOLS = pathlib.Path(__file__).resolve().parent
+LIB = TOOLS.parent / "lib"
+SHIM = TOOLS / "mcp-shim"
+sys.path.insert(0, str(LIB))
+from rh.config import ConfigError, load  # noqa: E402
+
+
+def project() -> pathlib.Path:
+    try:
+        cfg = load(require=True)
+    except ConfigError as e:
+        sys.exit(f"lean-lsp: {e}")
+    p = cfg.path("lean")
+    if p is None:
+        sys.exit("lean-lsp: research.toml has no [lean].project")
+    return p
+
+
+def server_command(spec: dict) -> list:
+    """lean-lsp-mcp from PATH, else ~/.local/bin, else through uvx at the pinned version."""
+    exe = shutil.which("lean-lsp-mcp") or (str(pathlib.Path.home() / ".local/bin/lean-lsp-mcp")
+                                           if (pathlib.Path.home() / ".local/bin/lean-lsp-mcp").exists() else None)
+    if exe:
+        return [exe]
+    if shutil.which("uvx"):
+        return ["uvx", f"lean-lsp-mcp=={spec['version']}"]
+    sys.exit("lean-lsp: lean-lsp-mcp not found (install it with `uv tool install lean-lsp-mcp`; see research-doctor)")
+
+
+PROJECT = None
+NAME = None
+
+
+def ensure():
+    global PROJECT, NAME
+    PROJECT = PROJECT or project()
+    NAME = NAME or os.environ.get("LEAN_LSP_SHIM") or \
+        "lean-lsp-" + hashlib.sha256(str(PROJECT).encode()).hexdigest()[:8]
+    if subprocess.run([str(SHIM), "status", NAME], capture_output=True).returncode == 0:
+        return
+    spec = json.loads((LIB / "lean-lsp-mcp.json").read_text())
+    env = dict(os.environ, **spec.get("env", {}))
+    r = subprocess.run([str(SHIM), "start", NAME, "--cwd", str(PROJECT), "--", *server_command(spec),
+                        *spec.get("args", [])], env=env, capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"lean-lsp: could not start the server: {r.stdout}{r.stderr}")
+
+
+def ensure_name_only():
+    global PROJECT, NAME
+    PROJECT = PROJECT or project()
+    NAME = NAME or os.environ.get("LEAN_LSP_SHIM") or \
+        "lean-lsp-" + hashlib.sha256(str(PROJECT).encode()).hexdigest()[:8]
+
+
+def call(tool, args):
+    ensure()
+    return subprocess.run([str(SHIM), "call", NAME, tool, json.dumps(args)]).returncode
+
+
+def path(f):
+    return str(pathlib.Path(f).resolve())
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    c = a[0]
+    if c == "goal" and len(a) >= 3:
+        args = {"file_path": path(a[1]), "line": int(a[2])}
+        if len(a) > 3:
+            args["column"] = int(a[3])
+        return call("lean_goal", args)
+    if c == "diag" and len(a) >= 2:
+        return call("lean_diagnostic_messages", {"file_path": path(a[1])})
+    if c == "try" and len(a) >= 4:
+        return call("lean_multi_attempt", {"file_path": path(a[1]), "line": int(a[2]), "snippets": a[3:]})
+    if c == "search" and len(a) >= 2:
+        return call("lean_local_search", {"query": " ".join(a[1:])})
+    if c == "loogle" and len(a) >= 2:
+        return call("lean_loogle", {"query": " ".join(a[1:])})
+    if c == "hover" and len(a) >= 4:
+        return call("lean_hover_info", {"file_path": path(a[1]), "line": int(a[2]), "column": int(a[3])})
+    if c == "outline" and len(a) >= 2:
+        return call("lean_file_outline", {"file_path": path(a[1])})
+    if c == "tool" and len(a) >= 2:
+        return call(a[1], json.loads(a[2]) if len(a) > 2 else {})
+    if c == "tools":
+        ensure()
+        return subprocess.run([str(SHIM), "tools", NAME]).returncode
+    if c == "stop":
+        ensure_name_only()
+        return subprocess.run([str(SHIM), "stop", NAME]).returncode
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

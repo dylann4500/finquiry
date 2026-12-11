@@ -1,0 +1,599 @@
+#!/usr/bin/env python3
+"""lean-check: compile Lean files and audit their axioms.
+
+    lean-check FILE...            check the given .lean files (any cwd; absolute or relative paths)
+    lean-check --all              `lake build`, then audit every module of the library
+    lean-check --brief ...        at most ~20 lines of output (for hooks)
+    lean-check --frozen REF FILE  also require every theorem stated in REF (with sorry) to exist in FILE
+                                  with exactly the same type, so a statement cannot be weakened unnoticed
+    lean-check --timeout S ...    give up after S seconds (exit 2)
+
+Per FILE: compiles a temporary copy with `lake env lean` from the project root (found by walking
+up from the file to lakefile.toml / lakefile.lean; for --all, from the working directory, else the
+[lean].project of research.toml), with a command appended that lists every constant the file
+defines and the axioms each depends on (Lean.collectAxioms). The file FAILS if
+
+  * the compile reports an error, or a "declaration uses `sorry`" warning;
+  * any constant (theorems and definitions alike) depends on an axiom other than the allowed
+    ones (research.toml [lean].axioms; default propext, Classical.choice, Quot.sound), which
+    catches sorryAx, custom `axiom`s and the auxiliary axiom that `native_decide` introduces;
+  * the source text, with comments and string literals removed, contains a forbidden word
+    ([lean].forbidden; default `sorry`, `admit`, `native_decide`).
+
+--all runs `lake build`, then imports the library root in one temporary file and audits every
+constant of every module under the root's namespace, text-scans each module file, and warns
+about .lean files under the library folder that the root does not import (even transitively).
+
+Exit codes: 0 pass, 1 fail, 2 usage or tool error (lake missing, file not found, timeout).
+Standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import pathlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
+try:
+    from rh.config import ConfigError, load as _load_config
+    try:
+        CFG = _load_config()
+    except ConfigError as _e:
+        sys.exit(f"lean-check: {_e}")
+except ImportError:  # running outside the harness checkout
+    CFG = None
+
+# What a file may use: research.toml's [lean].axioms and [lean].forbidden (these are the defaults).
+ALLOWED_AXIOMS = set(CFG.lean["axioms"]) if CFG is not None else {"propext", "Classical.choice", "Quot.sound"}
+_FORBID_WORDS = list(CFG.lean["forbidden"]) if CFG is not None else ["sorry", "admit", "native_decide"]
+FORBIDDEN = re.compile(r"(?<![\w'.])(" + "|".join(re.escape(w) for w in _FORBID_WORDS) + r")(?![\w'])")
+MARK = "LEANCHECK\t"
+MODMARK = "LEANMOD\t"
+
+KIND = ('match ci with | .thmInfo _ => "theorem" | .defnInfo _ => "def" | .axiomInfo _ => "axiom" '
+        '| .opaqueInfo _ => "opaque" | .inductInfo _ => "inductive" | .ctorInfo _ => "ctor" '
+        '| .recInfo _ => "rec" | .quotInfo _ => "quot"')
+
+FILE_SNIPPET = """
+
+-- lean-check: list the constants of this file and their axioms
+open Lean Elab Command in
+#eval show CommandElabM Unit from do
+  let env ← getEnv
+  let mut out : Array String := #[]
+  for (n, ci) in env.constants.map₂.toList do
+    let axs ← collectAxioms n
+    let kind := """ + KIND + """
+    out := out.push s!"LEANCHECK\\t{kind}\\t{n}\\t{n.isInternal}\\t{axs.toList}"
+    out := out.push s!"LEANTYPE\\t{n}\\t{ci.type.hash}"
+  IO.println (String.intercalate "\\n" out.toList)
+"""
+
+ALL_SNIPPET = """import {root}
+import Lean
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from do
+  let env ← getEnv
+  let mut out : Array String := #[]
+  for i in [0:env.header.moduleNames.size] do
+    let mod := env.header.moduleNames[i]!
+    if (`{root}).isPrefixOf mod then
+      out := out.push s!"LEANMOD\\t{{mod}}"
+      for n in env.header.moduleData[i]!.constNames do
+        let some ci := env.find? n | continue
+        let axs ← collectAxioms n
+        let kind := """ + KIND + """
+        out := out.push s!"LEANCHECK\\t{{mod}}\\t{{kind}}\\t{{n}}\\t{{n.isInternal}}\\t{{axs.toList}}"
+  IO.println (String.intercalate "\\n" out.toList)
+"""
+
+
+class ToolError(Exception):
+    pass
+
+
+class Deadline:
+    def __init__(self, seconds: float | None):
+        self.end = None if seconds is None else time.monotonic() + seconds
+
+    def left(self) -> float | None:
+        if self.end is None:
+            return None
+        rest = self.end - time.monotonic()
+        if rest <= 0:
+            raise ToolError("timed out")
+        return rest
+
+
+# ---------------------------------------------------------------- source scan
+
+_CHAR_LIT = re.compile(r"'(\\.|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|[^\\'\n])'")
+
+
+def strip_comments_and_strings(src: str) -> str:
+    """Blank out comments (nested block comments included), string and char literals.
+
+    Newlines are kept so that line numbers survive."""
+    out = []
+    i, n = 0, len(src)
+
+    def blank(s: str) -> str:
+        return "".join(c if c == "\n" else " " for c in s)
+
+    while i < n:
+        c = src[i]
+        if src.startswith("--", i):
+            j = src.find("\n", i)
+            j = n if j < 0 else j
+            out.append(blank(src[i:j]))
+            i = j
+        elif src.startswith("/-", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if src.startswith("/-", j):
+                    depth += 1
+                    j += 2
+                elif src.startswith("-/", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            out.append(blank(src[i:j]))
+            i = j
+        elif c == "r" and re.match(r'r#*"', src[i:i + 12]) and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] in "_'.")):
+            m = re.match(r'r(#*)"', src[i:])
+            hashes = m.group(1)
+            close = '"' + hashes
+            j = src.find(close, i + len(m.group(0)))
+            j = n if j < 0 else j + len(close)
+            out.append(blank(src[i:j]))
+            i = j
+        elif c == '"':
+            j = i + 1
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            j = min(j + 1, n)
+            out.append(blank(src[i:j]))
+            i = j
+        elif c == "'" and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] in "_'.!?")):
+            m = _CHAR_LIT.match(src, i)
+            if m:
+                out.append(blank(m.group(0)))
+                i = m.end()
+            else:
+                out.append(c)
+                i += 1
+        elif c == "«":  # «quoted identifier»
+            j = src.find("»", i)
+            j = n if j < 0 else j + 1
+            out.append(src[i:j])
+            i = j
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def scan_text(path: pathlib.Path) -> list[str]:
+    code = strip_comments_and_strings(path.read_text(encoding="utf-8"))
+    hits = []
+    for ln, line in enumerate(code.splitlines(), 1):
+        for m in FORBIDDEN.finditer(line):
+            hits.append(f"line {ln}: `{m.group(1)}` in the source")
+    return hits
+
+
+# ---------------------------------------------------------------- lean helpers
+
+def find_root(start: pathlib.Path) -> pathlib.Path:
+    p = start if start.is_dir() else start.parent
+    for d in [p, *p.parents]:
+        if (d / "lakefile.toml").exists() or (d / "lakefile.lean").exists():
+            return d
+    raise ToolError(f"no lakefile.toml above {start}")
+
+
+def default_root() -> pathlib.Path:
+    """The lake project above the working directory, else the one research.toml names ([lean].project)."""
+    try:
+        return find_root(pathlib.Path.cwd())
+    except ToolError:
+        cand = CFG.path("lean") if CFG is not None else None
+        if cand is not None and ((cand / "lakefile.toml").exists() or (cand / "lakefile.lean").exists()):
+            return cand
+        raise
+
+
+def lib_name(root: pathlib.Path) -> str:
+    toml = root / "lakefile.toml"
+    if toml.exists():
+        txt = toml.read_text()
+        m = re.search(r'\[\[lean_lib\]\]\s*\n\s*name\s*=\s*"([^"]+)"', txt)
+        if m:
+            return m.group(1)
+    raise ToolError(f"cannot find a [[lean_lib]] name in {root}/lakefile.toml")
+
+
+def lake() -> str:
+    exe = shutil.which("lake")
+    if not exe:
+        for c in ("/opt/homebrew/bin/lake", os.path.expanduser("~/.elan/bin/lake")):
+            if os.path.exists(c):
+                return c
+        raise ToolError("lake not found on PATH")
+    return exe
+
+
+def run(cmd: list[str], cwd: pathlib.Path, deadline: Deadline) -> subprocess.CompletedProcess:
+    nice = ["nice"] if shutil.which("nice") else []
+    proc = subprocess.Popen(nice + cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            start_new_session=True)  # own process group, so a timeout kills lean too
+    try:
+        out, err = proc.communicate(timeout=deadline.left())
+    except (subprocess.TimeoutExpired, ToolError):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        raise ToolError(f"timed out running {' '.join(cmd[:3])}")
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+
+def display(name: str) -> str:
+    """Strip the private-name prefix `_private.<module>.0.`."""
+    m = re.match(r"_private\.(?:.*?)\.0\.(.*)$", name)
+    return (m.group(1) + " (private)") if m else name
+
+
+_AUX_LAST = re.compile(r"^(eq_\d+|eq_def|eq_unfold|injEq|inj|sizeOf_spec|match_\d+|proof_\d+|induct|"
+                       r"ctorIdx|noConfusion|noConfusionType)$")
+
+
+def is_internal(name: str, flag: str) -> bool:
+    """Compiler-generated names (equation lemmas, `_simp_` / `_proof_` auxiliaries) are not listed."""
+    shown = display(name).removesuffix(" (private)")
+    parts = shown.split(".")
+    return any(part.startswith("_") for part in parts) or bool(_AUX_LAST.match(parts[-1])) or (
+        flag == "true" and not name.startswith("_private."))
+
+
+_IMPORT = re.compile(r"\s*(?:public\s+|meta\s+|private\s+)*import\s+[^\s]+")
+
+
+def add_lean_import(src: str) -> tuple[str, str | None]:
+    """Make `Lean` (the metaprogramming library) available to the appended command.
+
+    `import Lean` is inserted on the same line, right after the file's last import, so line numbers do
+    not move. For any file that imports Mathlib this changes nothing (Mathlib imports Lean). A file with
+    no imports gets `import Lean` as a new first line (check_file maps the line numbers back), and the
+    report says so."""
+    code = strip_comments_and_strings(src)
+    lines = src.split("\n")
+    clines = code.split("\n")
+    last = None  # (line index, column after the import)
+    for idx, cl in enumerate(clines):
+        stripped = cl.strip()
+        if not stripped:
+            continue
+        pos, hit = 0, False
+        while True:
+            m = _IMPORT.match(cl, pos)
+            if not m:
+                break
+            pos, hit = m.end(), True
+        if hit:
+            last = (idx, pos)
+            if cl[pos:].strip():  # something else follows the imports on this line
+                break
+            continue
+        if stripped in ("prelude", "module") or stripped.startswith("module"):
+            continue
+        break
+    if last is None:
+        # its own first line: putting it in front of line 1 would shift that line's columns and break the
+        # indentation of a tactic block that starts on the next line. check_file shifts line numbers back.
+        return "import Lean\n" + src, "the file imports nothing; it was checked with `import Lean` added"
+    idx, col = last
+    lines[idx] = lines[idx][:col] + " import Lean" + lines[idx][col:]
+    return "\n".join(lines), None
+
+
+def parse_axioms(s: str) -> list[str]:
+    s = s.strip()
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1]
+    return [a.strip() for a in s.split(",") if a.strip()]
+
+
+# ---------------------------------------------------------------- per-file check
+
+def stale_imports(root: pathlib.Path, src: str) -> list[str]:
+    """Project modules imported (transitively) by `src` whose .olean is missing or older than the source:
+    `lake env lean` would check against the old build (idea from LeanBack's stale check, reimplemented)."""
+    lib = lib_name(root)
+    olean_dir = root / ".lake" / "build" / "lib" / "lean"
+    seen, stale, todo = set(), [], re.findall(r"^import\s+(\S+)", src, re.M)
+    while todo:
+        mod = todo.pop()
+        if mod in seen or not (mod == lib or mod.startswith(lib + ".")):
+            continue
+        seen.add(mod)
+        lean = root / (mod.replace(".", "/") + ".lean")
+        olean = olean_dir / (mod.replace(".", "/") + ".olean")
+        if not lean.exists():
+            continue
+        if not olean.exists() or lean.stat().st_mtime > olean.stat().st_mtime:
+            stale.append(mod)
+        todo += re.findall(r"^import\s+(\S+)", lean.read_text(encoding="utf-8", errors="replace"), re.M)
+    return sorted(stale)
+
+
+def check_file(path: pathlib.Path, deadline: Deadline, shown: str, root: pathlib.Path | None = None) -> dict:
+    res = {"file": shown, "errors": [], "sorry": [], "bad_axioms": [], "text": [], "warnings": [],
+           "theorems": [], "constants": 0, "tool": None, "types": {}, "theorem_names": [], "frozen": []}
+    res["text"] = scan_text(path)
+    root = root or find_root(path)
+    src = path.read_text(encoding="utf-8")
+    res["stale"] = stale_imports(root, src)
+    nlines = src.count("\n") + 1
+    tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="lean-check-"))
+    try:
+        tmp = tmpdir / path.name
+        body, note = add_lean_import(src)
+        offset = 1 if note else 0   # a new first line was added
+        if note:
+            res["warnings"].append(f"{shown}: note: {note}")
+        tmp.write_text(body + FILE_SNIPPET, encoding="utf-8")
+        t0 = time.monotonic()
+        r = run([lake(), "env", "lean", str(tmp)], root, deadline)
+        res["seconds"] = round(time.monotonic() - t0, 1)
+        out = (r.stdout + r.stderr).replace(str(tmp), shown)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    msg_re = re.compile(re.escape(shown) + r":(\d+):(\d+): (error|warning|info)(?:\([^)]*\))?: ?(.*)")
+    lines = out.splitlines()
+    i = 0
+    marks = []
+    while i < len(lines):
+        line = lines[i]
+        if MARK in line:
+            marks.append(line[line.index(MARK):])
+            i += 1
+            continue
+        if "LEANTYPE\t" in line:
+            parts = line[line.index("LEANTYPE\t"):].split("\t")
+            if len(parts) >= 3:
+                res["types"][parts[1]] = parts[2].strip()
+            i += 1
+            continue
+        m = msg_re.match(line)
+        if m:
+            ln, sev, text = int(m.group(1)) - offset, m.group(3), m.group(4)
+            # gather continuation lines of this message
+            j = i + 1
+            body = [text]
+            while j < len(lines) and not msg_re.match(lines[j]) and MARK not in lines[j]:
+                body.append(lines[j])
+                j += 1
+            full = "\n".join(body).strip()
+            first = f"{shown}:{ln}: {full.splitlines()[0] if full else ''}"
+            if ln > nlines:  # inside the appended snippet
+                if sev == "error":
+                    res["tool"] = f"lean-check's axiom command failed: {full[:300]}"
+            elif sev == "error":
+                res["errors"].append(first)
+            elif sev == "warning" and re.search(r"declaration uses .?sorry", full):
+                res["sorry"].append(first)
+            elif sev == "warning":
+                res["warnings"].append(first)
+            i = j
+            continue
+        if line.strip() and "error" in line.lower() and not res["errors"]:
+            res["errors"].append(line.strip())
+        i += 1
+    if r.returncode and not res["errors"] and not res["tool"]:
+        res["errors"].append(f"lean exited with {r.returncode}: {out.strip()[:300]}")
+    for mline in marks:
+        parts = mline.split("\t")
+        if len(parts) < 5:
+            continue
+        _, kind, name, flag, axs = parts[:5]
+        axioms = parse_axioms(axs)
+        res["constants"] += 1
+        bad = [a for a in axioms if a not in ALLOWED_AXIOMS]
+        if bad:
+            res["bad_axioms"].append(f"{display(name)} ({kind}) uses {', '.join(bad)}")
+        if kind == "theorem" and not is_internal(name, flag):
+            res["theorems"].append((display(name), axioms))
+            res["theorem_names"].append(name)
+    if not marks and not res["errors"] and not res["tool"]:
+        res["tool"] = "the axiom listing did not run (no output from the appended command)"
+    res["ok"] = not (res["errors"] or res["sorry"] or res["bad_axioms"] or res["text"] or res["tool"])
+    return res
+
+
+# ---------------------------------------------------------------- --all
+
+def check_all(root: pathlib.Path, deadline: Deadline) -> dict:
+    name = lib_name(root)
+    res = {"root": str(root), "lib": name, "errors": [], "bad_axioms": [], "text": [], "sorry": [],
+           "warnings": [], "unimported": [], "modules": [], "theorems": 0, "constants": 0, "tool": None}
+    t0 = time.monotonic()
+    b = run([lake(), "build"], root, deadline)
+    res["build_seconds"] = round(time.monotonic() - t0, 1)
+    bout = b.stdout + b.stderr
+    for line in bout.splitlines():
+        if re.search(r": error", line) or line.startswith("error:"):
+            res["errors"].append(line.strip())
+        if re.search(r"declaration uses .?sorry", line):
+            res["sorry"].append(line.strip())
+    if b.returncode:
+        if not res["errors"]:
+            res["errors"].append(f"lake build exited with {b.returncode}: {bout.strip()[-400:]}")
+        res["ok"] = False
+        return res
+    tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="lean-check-all-"))
+    try:
+        tmp = tmpdir / "LeanCheckAll.lean"
+        tmp.write_text(ALL_SNIPPET.format(root=name), encoding="utf-8")
+        t1 = time.monotonic()
+        r = run([lake(), "env", "lean", str(tmp)], root, deadline)
+        res["audit_seconds"] = round(time.monotonic() - t1, 1)
+        out = r.stdout + r.stderr
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    if r.returncode:
+        res["tool"] = f"axiom audit failed: {out.strip()[:400]}"
+    mods = set()
+    for line in out.splitlines():
+        if MODMARK in line:
+            mods.add(line.split("\t", 1)[1].strip())
+        elif MARK in line:
+            parts = line[line.index(MARK):].split("\t")
+            if len(parts) < 6:
+                continue
+            _, mod, kind, cname, flag, axs = parts[:6]
+            res["constants"] += 1
+            bad = [a for a in parse_axioms(axs) if a not in ALLOWED_AXIOMS]
+            if bad:
+                res["bad_axioms"].append(f"{mod}: {display(cname)} ({kind}) uses {', '.join(bad)}")
+            if kind == "theorem" and not is_internal(cname, flag):
+                res["theorems"] += 1
+    res["modules"] = sorted(mods)
+    for mod in sorted(mods):
+        f = root / (mod.replace(".", "/") + ".lean")
+        if f.exists():
+            for h in scan_text(f):
+                res["text"].append(f"{f.relative_to(root)}: {h}")
+    libdir = root / name
+    for f in (sorted(libdir.rglob("*.lean")) if mods else []):
+        mod = ".".join(f.relative_to(root).with_suffix("").parts)
+        if mod not in mods:
+            res["unimported"].append(str(f.relative_to(root)))
+    if not mods and not res["tool"]:
+        res["tool"] = "the audit listed no modules"
+    res["ok"] = not (res["errors"] or res["sorry"] or res["bad_axioms"] or res["text"] or res["tool"])
+    return res
+
+
+# ---------------------------------------------------------------- reporting
+
+def report_file(res: dict, brief: bool) -> list[str]:
+    tag = "PASS" if res["ok"] else "FAIL"
+    head = f"{tag} {res['file']}: {len(res['theorems'])} theorems, {res['constants']} constants"
+    if "seconds" in res:
+        head += f", {res['seconds']} s"
+    lines = [head]
+    problems = ([f"  tool: {res['tool']}"] if res["tool"] else []) + \
+        [f"  error: {e}" for e in res["errors"]] + \
+        [f"  sorry: {e}" for e in res["sorry"]] + \
+        [f"  axiom: {e}" for e in res["bad_axioms"]] + \
+        [f"  text: {e}" for e in res["text"]] + \
+        [f"  frozen: {e}" for e in res.get("frozen", [])]
+    if res.get("stale"):
+        problems.append(f"  stale import (warning; build first: lake build {' '.join(res['stale'][:4])}): "
+                        f"{', '.join(res['stale'][:6])} changed since the last build, so this check used the old "
+                        "version")
+    if brief:
+        lines += problems[:4] + ([f"  ... and {len(problems) - 4} more"] if len(problems) > 4 else [])
+        return lines
+    lines += problems
+    if res["warnings"]:
+        lines.append(f"  {len(res['warnings'])} other warnings:")
+        lines += [f"    {w}" for w in res["warnings"][:30]]
+    if res["theorems"]:
+        lines.append("  theorems (axioms):")
+        for nm, axs in sorted(res["theorems"]):
+            lines.append(f"    {nm}: {', '.join(axs) if axs else 'none'}")
+    return lines
+
+
+def report_all(res: dict, brief: bool) -> list[str]:
+    tag = "PASS" if res["ok"] else "FAIL"
+    lines = [f"{tag} --all {res['root']}: {len(res['modules'])} modules, {res['theorems']} theorems, "
+             f"{res['constants']} constants (build {res.get('build_seconds', '?')} s, "
+             f"audit {res.get('audit_seconds', '?')} s)"]
+    problems = ([f"  tool: {res['tool']}"] if res["tool"] else []) + \
+        [f"  error: {e}" for e in res["errors"]] + [f"  sorry: {e}" for e in res["sorry"]] + \
+        [f"  axiom: {e}" for e in res["bad_axioms"]] + [f"  text: {e}" for e in res["text"]]
+    warn = [f"  warning: not imported by {res['lib']}.lean (not built or checked): {u}" for u in res["unimported"]]
+    cap = 12 if brief else len(problems)
+    lines += problems[:cap] + ([f"  ... and {len(problems) - cap} more"] if len(problems) > cap else [])
+    lines += warn[:5] if brief else warn
+    return lines
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="lean-check", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("files", nargs="*")
+    ap.add_argument("--all", action="store_true", help="lake build, then audit every module of the library")
+    ap.add_argument("--brief", action="store_true", help="at most ~20 lines of output")
+    ap.add_argument("--timeout", type=float, default=None, help="give up after this many seconds (exit 2)")
+    ap.add_argument("--frozen", metavar="REF.lean",
+                    help="a file stating the expected theorems (with sorry, same imports and namespaces): every "
+                         "theorem in it must exist in each FILE with exactly the same type")
+    a = ap.parse_args(argv)
+    if not a.files and not a.all:
+        ap.print_usage(sys.stderr)
+        print("lean-check: give FILE... or --all", file=sys.stderr)
+        return 2
+    deadline = Deadline(a.timeout)
+    out: list[str] = []
+    ok = True
+    try:
+        if a.all:
+            root = find_root(pathlib.Path(a.files[0]).resolve()) if a.files else default_root()
+            r = check_all(root, deadline)
+            out += report_all(r, a.brief)
+            ok &= r["ok"]
+            if r["tool"] and not (r["errors"] or r["sorry"] or r["bad_axioms"] or r["text"]):
+                print("\n".join(out))
+                return 2
+        else:
+            for f in a.files:
+                p = pathlib.Path(f).expanduser()
+                if not p.is_absolute():
+                    p = pathlib.Path.cwd() / p
+                p = p.resolve()
+                if not p.exists() or p.suffix != ".lean":
+                    raise ToolError(f"not a .lean file: {f}")
+                r = check_file(p, deadline, f)
+                if a.frozen:
+                    ref = pathlib.Path(a.frozen).expanduser().resolve()
+                    if not ref.exists():
+                        raise ToolError(f"--frozen: no such file {a.frozen}")
+                    fr = check_file(ref, deadline, a.frozen, root=find_root(p))
+                    if fr["errors"] or not fr["types"]:
+                        raise ToolError(f"--frozen: {a.frozen} does not compile: {(fr['errors'] or [fr['tool']])[0]}")
+                    for name in fr["theorem_names"]:
+                        if name not in r["types"]:
+                            r["frozen"].append(f"{display(name)} is missing (it is stated in {a.frozen})")
+                        elif r["types"][name] != fr["types"][name]:
+                            r["frozen"].append(f"the statement of {display(name)} differs from {a.frozen}")
+                    r["ok"] = r["ok"] and not r["frozen"]
+                out += report_file(r, a.brief)
+                ok &= r["ok"]
+                if r["tool"] and not (r["errors"] or r["sorry"] or r["bad_axioms"] or r["text"]):
+                    print("\n".join(out))
+                    return 2
+    except ToolError as e:
+        print("\n".join(out + [f"lean-check: {e}"]))
+        return 2
+    if a.brief and len(out) > 20:
+        out = out[:19] + [f"... ({len(out) - 19} more lines; run without --brief)"]
+    print("\n".join(out))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
