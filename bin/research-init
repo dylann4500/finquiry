@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""research-init: set up a project for the research harness (never overwrites anything).
+
+    research-init [--root DIR] [--name NAME] [--lean DIR] [--paper PREFIX=DIR ...] [--dry-run]
+
+Run it at the top of the repository (or wherever research.toml should live). It writes:
+  research.toml           the configuration (paths, hard rules, Lean, papers, search, compute, loop);
+                          the [lean] and [papers] tables are filled from --lean/--paper, or found:
+                          a lakefile under the research root, folders holding main.tex
+  R/QUEUE.md, ATTEMPTS.md, LEDGER.md, REPRODUCE.md, problems/, library/   (R = --root, default .)
+  .gitignore              adds .research/cache/ (rebuildable indexes and builds)
+  CLAUDE.md               appends a short "Research harness" section (once)
+  .mcp.json               adds the lean-lsp server (project scope) when a Lean project is configured
+Files that exist are left alone and listed as "kept". Exit codes: 0 done, 2 usage error.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import re
+import sys
+
+HARNESS = pathlib.Path(__file__).resolve().parent.parent
+TEMPLATES = HARNESS / "templates"
+SKIP = {".git", ".lake", ".research", "node_modules", ".venv", "__pycache__", "build", "_build"}
+
+LEAN_BLOCK = '''
+[lean]                          # the Lean project (lean-check, lean-lsp, the stop check, claimgraph)
+project = "{project}"           # lake project folder, relative to R
+library = "{library}"           # root module name
+forbidden = ["sorry", "admit", "native_decide"]
+axioms = ["propext", "Classical.choice", "Quot.sound"]
+'''
+LEAN_NONE = '''
+# [lean]                        # uncomment for a Lean project (lean-check, lean-lsp, stop check)
+# project = "lean"
+# library = "MyProject"
+'''
+PAPER_BLOCK = '''
+[papers.{prefix}]                    # a LaTeX paper (paper-check, claimgraph); refer to results as "{prefix} 3.2"
+dir = "{dir}"
+words = []                      # regexes that also name this paper in the ledger, e.g. ["[Pp]reprint"]
+cites = {{}}                      # bibitem key -> prefix, when this paper cites another paper here
+'''
+PAPER_NONE = '''
+# [papers.A]                    # uncomment for a LaTeX paper (folder holding main.tex)
+# dir = "paper"
+# words = ["[Pp]reprint"]
+# cites = {}
+'''
+
+
+def find_lean(root: pathlib.Path) -> "pathlib.Path | None":
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP and not d.startswith(".")]
+        if "lakefile.toml" in filenames or "lakefile.lean" in filenames:
+            return pathlib.Path(dirpath)
+    return None
+
+
+def lean_library(project: pathlib.Path) -> str:
+    toml = project / "lakefile.toml"
+    if toml.exists():
+        m = re.search(r'\[\[lean_lib\]\]\s*\n\s*name\s*=\s*"([^"]+)"', toml.read_text())
+        if m:
+            return m.group(1)
+    lean = project / "lakefile.lean"
+    if lean.exists():
+        m = re.search(r"lean_lib\s+«?([\w.]+)»?", lean.read_text())
+        if m:
+            return m.group(1)
+    return project.name
+
+
+def find_papers(root: pathlib.Path) -> "list[pathlib.Path]":
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP and not d.startswith(".")]
+        if "main.tex" in filenames:
+            out.append(pathlib.Path(dirpath))
+            dirnames[:] = []
+    return sorted(out)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="research-init", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--root", default=".", help="the research root R, relative to here (default .)")
+    ap.add_argument("--name", default="", help="project name (shown in digests)")
+    ap.add_argument("--lean", help="lake project folder (default: found under R)")
+    ap.add_argument("--no-lean", action="store_true", help="do not configure Lean even if a lakefile is found")
+    ap.add_argument("--paper", action="append", default=[], metavar="PREFIX=DIR",
+                    help="a LaTeX paper folder (default: folders under R holding main.tex)")
+    ap.add_argument("--dry-run", action="store_true", help="say what would be written, write nothing")
+    a = ap.parse_args()
+
+    here = pathlib.Path.cwd().resolve()
+    R = (here / a.root).resolve()
+    if not R.is_dir() and not a.dry_run:
+        R.mkdir(parents=True)
+    wrote, kept = [], []
+
+    def write(path: pathlib.Path, text: str) -> None:
+        if path.exists():
+            kept.append(path)
+            return
+        wrote.append(path)
+        if not a.dry_run:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+    # Lean and papers
+    lean_dir = None
+    if not a.no_lean:
+        lean_dir = (R / a.lean).resolve() if a.lean else (find_lean(R) if R.is_dir() else None)
+    papers = []
+    for spec in a.paper:
+        if "=" not in spec:
+            print(f"research-init: --paper wants PREFIX=DIR, got {spec!r}", file=sys.stderr)
+            return 2
+        k, d = spec.split("=", 1)
+        papers.append((k.strip(), (R / d).resolve()))
+    if not a.paper and R.is_dir():
+        papers = [(chr(ord("A") + i), d) for i, d in enumerate(find_papers(R)[:26])]
+
+    def relR(p: pathlib.Path) -> str:
+        return os.path.relpath(p, R)
+
+    lean_text = LEAN_BLOCK.format(project=relR(lean_dir), library=lean_library(lean_dir)) if lean_dir else LEAN_NONE
+    paper_text = "".join(PAPER_BLOCK.format(prefix=k, dir=relR(d)) for k, d in papers) or PAPER_NONE
+    name = a.name or R.name
+    cfg = (TEMPLATES / "research.toml").read_text()
+    cfg = cfg.replace("{name}", name.replace('"', "'")).replace("{root}", os.path.relpath(R, here)) \
+        .replace("{lean}", lean_text).replace("{papers}", paper_text)
+    write(here / "research.toml", cfg)
+
+    for f in ("QUEUE.md", "ATTEMPTS.md", "LEDGER.md", "REPRODUCE.md"):
+        write(R / f, (TEMPLATES / f).read_text())
+    for d in ("problems", "library"):
+        write(R / d / ".gitkeep", "")
+
+    # .gitignore: rebuildable caches
+    gi = here / ".gitignore"
+    line = ".research/cache/"
+    existing = gi.read_text() if gi.exists() else ""
+    if not any(x.strip() in (line, "**/" + line, "/" + line) for x in existing.splitlines()):
+        wrote.append(gi)
+        if not a.dry_run:
+            with open(gi, "a") as f:
+                f.write(("" if not existing or existing.endswith("\n") else "\n")
+                        + "# research harness: rebuildable caches\n**/.research/cache/\n")
+    else:
+        kept.append(gi)
+
+    # CLAUDE.md: a short section, once
+    cm = here / "CLAUDE.md"
+    snippet = (TEMPLATES / "CLAUDE.md").read_text()
+    text = cm.read_text() if cm.exists() else ""
+    if "## Research harness" in text:
+        kept.append(cm)
+    else:
+        wrote.append(cm)
+        if not a.dry_run:
+            with open(cm, "a") as f:
+                f.write(("\n" if text and not text.endswith("\n\n") else "") + snippet)
+
+    # .mcp.json: the Lean language server, project scope
+    if lean_dir:
+        mj = here / ".mcp.json"
+        data = json.loads(mj.read_text()) if mj.exists() else {}
+        servers = data.setdefault("mcpServers", {})
+        if "lean-lsp" in servers:
+            kept.append(mj)
+        else:
+            spec = json.loads((HARNESS / "lib" / "lean-lsp-mcp.json").read_text())
+            servers["lean-lsp"] = {"type": "stdio", "command": "uvx",
+                                   "args": [f"lean-lsp-mcp=={spec['version']}", *spec["args"]],
+                                   "env": dict(spec["env"])}
+            wrote.append(mj)
+            if not a.dry_run:
+                mj.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+    verb = "would write" if a.dry_run else "wrote"
+    for p in wrote:
+        print(f"{verb}: {os.path.relpath(p, here)}")
+    for p in kept:
+        print(f"kept:  {os.path.relpath(p, here)} (exists)")
+    print(f"\nResearch root: {R}" + (f"\nLean project: {lean_dir}" if lean_dir else "")
+          + "".join(f"\nPaper {k}: {d}" for k, d in papers))
+    print("\nNext: edit research.toml ([rules] especially), put your first problems in "
+          f"{os.path.relpath(R / 'QUEUE.md', here)}, run `research-doctor`, and commit.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

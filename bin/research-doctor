@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""research-doctor: check that this machine and project have what the harness needs.
+
+    research-doctor [--online] [--json]
+
+Read-only: it installs nothing. Each line is OK, MISSING (with the command that fixes it) or
+NOTE. Checks depend on research.toml: Lean tools only with [lean].project, LaTeX tools only with
+[papers], AWS only with [compute].aws_profile. --online also asks AWS who the credentials belong
+to. Exit codes: 0 everything needed is there, 1 something needed is missing, 2 research.toml broken.
+"""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import platform
+import shutil
+import subprocess
+import sys
+
+HARNESS = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HARNESS / "lib"))
+from rh.config import ConfigError, load  # noqa: E402
+
+MAC = platform.system() == "Darwin"
+results: "list[dict]" = []
+
+
+def report(ok: "bool | None", what: str, fix: str = "", needed: bool = True) -> None:
+    results.append({"ok": ok, "what": what, "fix": fix, "needed": needed})
+
+
+def run(cmd: "list[str]", timeout: float = 30, env=None) -> "tuple[int, str]":
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except Exception as e:
+        return 127, str(e)
+
+
+def install_hint(brew: str, other: str) -> str:
+    return f"brew install {brew}" if MAC and shutil.which("brew") else other
+
+
+def main() -> int:
+    online = "--online" in sys.argv[1:]
+    as_json = "--json" in sys.argv[1:]
+    try:
+        cfg = load()
+    except ConfigError as e:
+        print(f"research.toml cannot be read: {e}")
+        return 2
+
+    # core
+    py = sys.version_info
+    report(py >= (3, 9), f"python3 {py.major}.{py.minor} (hooks need 3.9+)", install_hint("python", "install Python 3.9+"))
+    report(bool(shutil.which("git")), "git", install_hint("git", "install git"))
+    claude = shutil.which("claude")
+    report(bool(claude), "Claude Code CLI (claude)", "see https://code.claude.com/docs (install Claude Code)")
+    if claude:
+        rc, out = run([claude, "plugin", "list"], timeout=60)
+        report("research@" in out, "the research plugin is installed",
+               "in Claude Code: /plugin marketplace add <path or repo of research-harness>, then "
+               "/plugin install research@research-harness", needed=False)
+    uv = shutil.which("uv")
+    report(bool(uv), "uv (runs semsearch and its dependencies)",
+           install_hint("uv", "curl -LsSf https://astral.sh/uv/install.sh | sh"))
+    models = pathlib.Path(os.environ.get("SEMSEARCH_MODELS") or
+                          pathlib.Path.home() / ".cache" / "research-harness" / "semsearch-models")
+    report(models.is_dir() and any(models.iterdir()), f"semsearch model ({models})",
+           f"uv run --script {HARNESS / 'bin' / 'semsearch'} setup   (once, online; about 450 MB)")
+
+    # project
+    if cfg.file is None:
+        report(None, "no research.toml here or above (run research-init in your project)", needed=False)
+    else:
+        report(True, f"research.toml: {cfg.file}")
+        for key in ("queue", "attempts", "ledger"):
+            p = cfg.path(key)
+            report(p.exists(), f"{key}: {cfg.rel(p)}", "research-init (creates missing state files)")
+        top = cfg.git_toplevel()
+        report(top is not None, "the project is in a git repository", "git init", needed=False)
+        if top is not None:
+            rc, out = run(["git", "-C", str(top), "check-ignore", "-q",
+                           str((cfg.cache_dir("semsearch") or top) / "x")])
+            report(rc == 0, ".research/cache/ is gitignored", "research-init (adds it to .gitignore)", needed=False)
+        for s in cfg.rules["sealed"]:
+            report(None, f"sealed folder (guarded): {s}", needed=False)
+        if cfg.rules_file:
+            report(None, f"user-level rules: {cfg.rules_file}", needed=False)
+
+        # Lean
+        if cfg.lean["project"]:
+            lp = cfg.path("lean")
+            report(lp is not None and ((lp / "lakefile.toml").exists() or (lp / "lakefile.lean").exists()),
+                   f"Lean project at {cfg.rel(lp)}", "check [lean].project in research.toml")
+            report(bool(shutil.which("lake")), "lake / elan (Lean toolchain)",
+                   install_hint("elan-init", "curl https://elan.lean-lang.org/elan-init.sh -sSf | sh"))
+            built = lp is not None and (lp / ".lake" / "build").is_dir()
+            report(built, "the Lean project has been built (.lake/build)",
+                   f"cd {lp} && lake build   (with Mathlib: lake exe cache get first)" if lp else "", needed=False)
+            lsp = shutil.which("lean-lsp-mcp") or (pathlib.Path.home() / ".local/bin/lean-lsp-mcp").exists()
+            report(bool(lsp) or bool(uv), "lean-lsp-mcp (Lean language server for agents)",
+                   "uv tool install lean-lsp-mcp", needed=False)
+        # papers
+        if cfg.papers:
+            report(bool(shutil.which("tectonic") or shutil.which("latexmk")), "a LaTeX engine (tectonic or latexmk)",
+                   install_hint("tectonic", "install tectonic (https://tectonic-typesetting.github.io)"))
+            report(bool(shutil.which("pdftotext")), "pdftotext (poppler; PDF text checks)",
+                   install_hint("poppler", "install poppler-utils"), needed=not MAC)
+            for k, d in cfg.paper_dirs().items():
+                report((d / "main.tex").exists(), f"paper {k}: {cfg.rel(d)}/main.tex", "check [papers] in research.toml")
+        # AWS
+        prof = cfg.compute["aws_profile"]
+        if prof:
+            aws = shutil.which("aws")
+            report(bool(aws), "AWS CLI (rjob)", install_hint("awscli", "install the AWS CLI v2"))
+            if aws:
+                rc, out = run([aws, "configure", "list-profiles"])
+                report(prof in out.split(), f"AWS profile {prof}", f"aws configure --profile {prof}")
+                if online and prof in out.split():
+                    rc, out = run([aws, "sts", "get-caller-identity", "--output", "json"],
+                                  env=dict(os.environ, AWS_PROFILE=prof), timeout=60)
+                    ok = rc == 0 and not out.rstrip().rstrip("}").rstrip().rstrip('"').endswith(":root")
+                    report(ok, f"AWS credentials for {prof} work and are not root",
+                           f"aws configure --profile {prof} (an IAM user; never root)")
+
+    missing = [r for r in results if r["ok"] is False and r["needed"]]
+    if as_json:
+        print(json.dumps({"results": results, "missing": len(missing)}, indent=1))
+    else:
+        for r in results:
+            mark = "NOTE   " if r["ok"] is None else ("OK     " if r["ok"] else ("MISSING" if r["needed"] else "OPTIONAL"))
+            print(f"{mark} {r['what']}" + (f"\n          fix: {r['fix']}" if r["ok"] is False and r["fix"] else ""))
+        print(f"\n{len(missing)} needed item(s) missing." if missing else "\nEverything needed is there.")
+    return 1 if missing else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

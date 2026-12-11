@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""research-status: the research state in full: rules, paths, every queue row, recent ledger rows.
+
+    research-status [--all]     --all also lists settled and parked problems
+
+The session digest is the same text cut to 40 lines; this prints all of it.
+"""
+from __future__ import annotations
+
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
+from rh.config import ConfigError, load  # noqa: E402
+from rh.context import digest, git, queue_rows  # noqa: E402
+
+
+def main() -> int:
+    try:
+        cfg = load(require=True)
+    except ConfigError as e:
+        print(f"research-status: {e}", file=sys.stderr)
+        return 2
+    branch = git(cfg.root, "branch", "--show-current").strip()
+    text = digest(cfg, "status", branch, max_lines=10_000)
+    if "--all" in sys.argv[1:]:
+        rows = queue_rows(cfg, 10_000, include_closed=True)
+        text += "\nAll problems:\n" + "\n".join(rows)
+    print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
