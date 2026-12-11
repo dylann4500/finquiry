@@ -1,0 +1,476 @@
+#!/usr/bin/env python3
+"""research-loop: unattended research on the open problems of the queue, one problem per run.
+
+    research-loop [--once] [--max-runs N] [--problem ID] [--dry-run]
+                  [--max-turns N] [--referee-turns N] [--run-hours H]
+
+Run it from inside the coordinator's checkout (the project with research.toml). For each `open`
+row of the queue ([state].queue), in table order (rows with any other status are skipped, and so
+is any row another driver is running), one run:
+  1. a new worktree at ~/.research-loop/worktrees/<run-id> on a new branch loop/<id>-<stamp>, cut
+     from [loop].base (default: the current branch; committed work only), with the Lean build
+     reused (.lake/packages symlinked, .lake/build cloned copy-on-write) when [lean].project is set;
+  2. a headless researcher (`claude -p --agent researcher`, turn-limited, the harness's researcher
+     definition passed with --agents) on that problem, then the driver commits what it wrote;
+  3. a headless referee on the researcher's RESULTS.md, then commit;
+  4. a report in ~/.research-loop/runs/<run-id>/SUMMARY.md, one line in ~/.research-loop/INBOX.md
+     (the coordinator's to-read list, shown by the SessionStart digest), and the run's new
+     attempts-log entries appended to the coordinator's attempts log with the branch named.
+Nothing is pushed or merged. To take a result: `git checkout loop/<...> -- <paths>` in the
+coordinator worktree after reading the referee report.
+
+Stops (and says why in ~/.research-loop/driver.log and on stdout) when:
+  - the queue has no open row left that this invocation has not tried;
+  - three runs in a row fail (--max-failures);
+  - Claude Code is not signed in, or reports an auth or usage-limit error (`claude auth login`
+    fixes the first; it never retries an auth error);
+  - AWS credentials for [compute].aws_profile exist but are rejected (expired or revoked);
+  - the file ~/.research-loop/STOP exists (touch it to stop after the current run).
+There is no spending cap: the loop uses the signed-in account's Claude usage until a stop condition
+holds. Set --max-runs to bound it. Exit codes: 0 queue empty or --once/--max-runs done; 3 credentials; 4 repeated
+failures; 5 stopped by the STOP file; 2 usage error.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+HARNESS = HERE.parent
+sys.path.insert(0, str(HARNESS / "lib"))
+from rh.config import ConfigError, load as load_config  # noqa: E402
+from rh.context import ID_RE  # noqa: E402
+
+CFG = None          # the coordinator's configuration (set in main)
+REL = ""            # the research root, relative to the repository root
+STATE = pathlib.Path(os.environ.get("RESEARCH_LOOP_HOME", pathlib.Path.home() / ".research-loop"))
+AUTH_ERR = re.compile(r"Failed to authenticate|OAuth|not logged in|Please run /login|Invalid API key|"
+                      r"authentication_error|credit balance|401", re.I)
+LIMIT_ERR = re.compile(r"usage limit|rate[_ ]limit|limit reached|resets? at|429|overloaded", re.I)
+EXIT_DONE, EXIT_USAGE, EXIT_CREDS, EXIT_FAILS, EXIT_STOPFILE = 0, 2, 3, 4, 5
+
+
+class Stop(Exception):
+    def __init__(self, code: int, why: str):
+        super().__init__(why)
+        self.code, self.why = code, why
+
+
+def log(msg: str) -> None:
+    line = f"{dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+    print(line, flush=True)
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "driver.log", "a") as f:
+        f.write(line + "\n")
+
+
+def sh(cmd: list[str], cwd=None, check=True, timeout=None, env=None) -> subprocess.CompletedProcess:
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
+    if check and r.returncode:
+        raise RuntimeError(f"{' '.join(cmd[:4])} ... failed: {r.stderr.strip()[:500]}")
+    return r
+
+
+# ---------------------------------------------------------------------------------- queue
+
+def queue_rows(path: pathlib.Path) -> list[dict]:
+    rows = []
+    for line in path.read_text().splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) >= 3 and ID_RE.match(cells[0]):
+            rows.append({"id": cells[0], "problem": cells[1], "status": cells[2],
+                         "owner": cells[3] if len(cells) > 3 else "",
+                         "attempts": cells[4] if len(cells) > 4 else "",
+                         "results": cells[5] if len(cells) > 5 else ""})
+    return rows
+
+
+def running_claims() -> dict:
+    p = STATE / "claims.json"
+    try:
+        claims = json.loads(p.read_text())
+    except Exception:
+        return {}
+    alive = {}
+    for pid, c in claims.items():
+        try:
+            os.kill(c["pid"], 0)
+            alive[pid] = c
+        except (OSError, KeyError):
+            pass
+    return alive
+
+
+def claim_key(pid: str) -> str:
+    return f"{CFG.root if CFG else ''}:{pid}"
+
+
+def set_claim(pid: str, run_id: str | None) -> None:
+    pid = claim_key(pid)
+    claims = running_claims()
+    if run_id:
+        claims[pid] = {"run_id": run_id, "pid": os.getpid(), "since": time.time()}
+    else:
+        claims.pop(pid, None)
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = STATE / "claims.json.tmp"
+    tmp.write_text(json.dumps(claims, indent=1))
+    os.replace(tmp, STATE / "claims.json")
+
+
+def next_problem(queue: pathlib.Path, tried: set, only: str | None) -> dict | None:
+    claims = running_claims()
+    for r in queue_rows(queue):
+        if only and r["id"] != only:
+            continue
+        if r["status"].lower() != "open" or r["id"] in tried or claim_key(r["id"]) in claims:
+            continue
+        return r
+    return None
+
+
+def earlier_runs(pid: str) -> list[dict]:
+    p = STATE / "runs.jsonl"
+    if not p.exists():
+        return []
+    out = []
+    for line in p.read_text().splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("problem") == pid and d.get("project", str(CFG.root if CFG else "")) == str(CFG.root if CFG else ""):
+            out.append(d)
+    return out
+
+
+# ------------------------------------------------------------------------------- preflight
+
+def check_claude(claude: str) -> None:
+    if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        return  # long-lived token from `claude setup-token`; a bad token shows up as an auth error in the run
+    r = sh([claude, "auth", "status"], check=False, timeout=60)
+    try:
+        st = json.loads(r.stdout)
+    except ValueError:
+        st = {}
+    if r.returncode or not st.get("loggedIn"):
+        raise Stop(EXIT_CREDS, "Claude Code is not signed in (`claude auth status`: loggedIn false). "
+                   "Run `claude auth login` in a terminal, then start the loop again.")
+
+
+def check_aws() -> str:
+    prof = CFG.compute["aws_profile"] if CFG else ""
+    if not prof:
+        return "no AWS configured: this machine only"
+    if not shutil.which("aws"):
+        return "AWS CLI not installed: this machine only"
+    env = dict(os.environ, AWS_PROFILE=prof)
+    r = sh(["aws", "configure", "list-profiles"], check=False, timeout=30)
+    if prof not in r.stdout.split():
+        return f"AWS profile `{prof}` not configured: this machine only"
+    r = sh(["aws", "sts", "get-caller-identity", "--output", "json"], check=False, timeout=60, env=env)
+    if r.returncode:
+        err = r.stderr.strip()
+        if re.search(r"ExpiredToken|InvalidClientTokenId|SignatureDoesNotMatch|Unable to locate|expired", err, re.I):
+            raise Stop(EXIT_CREDS, f"AWS credentials for profile {prof} are rejected: {err[:300]}")
+        return f"AWS unreachable ({err[:120]}): this machine only"
+    return f"AWS available through rjob (AWS_PROFILE={prof})"
+
+
+def stopfile() -> None:
+    if (STATE / "STOP").exists():
+        raise Stop(EXIT_STOPFILE, f"stop file {STATE / 'STOP'} exists (delete it to run again)")
+
+
+# -------------------------------------------------------------------------------- worktree
+
+def make_worktree(src: pathlib.Path, base: str, run_id: str, branch: str) -> pathlib.Path:
+    wt = STATE / "worktrees" / run_id
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    sh(["git", "-C", str(src), "worktree", "add", "-b", branch, str(wt), base])
+    lean_rel = CFG.lean["project"] if CFG else ""
+    lean_src = src / REL / lean_rel / ".lake"
+    lean_dst = wt / REL / lean_rel / ".lake"
+    if lean_rel and (lean_src / "packages").is_dir() and lean_dst.parent.is_dir():
+        lean_dst.mkdir(exist_ok=True)
+        (lean_dst / "packages").symlink_to(lean_src / "packages")
+        if (lean_src / "build").is_dir():
+            sh(["cp", "-c", "-R", str(lean_src / "build"), str(lean_dst / "build")], check=False)
+        if (lean_src / "config").is_dir():
+            sh(["cp", "-c", "-R", str(lean_src / "config"), str(lean_dst / "config")], check=False)
+    return wt
+
+
+def commit_all(wt: pathlib.Path, msg: str) -> str:
+    sh(["git", "-C", str(wt), "add", "-A", "--", REL or "."])
+    st = sh(["git", "-C", str(wt), "status", "--porcelain", "--", REL or "."]).stdout
+    if not st.strip():
+        return ""
+    sh(["git", "-C", str(wt), "commit", "-q", "-m", msg])
+    return sh(["git", "-C", str(wt), "rev-parse", "--short", "HEAD"]).stdout.strip()
+
+
+# ---------------------------------------------------------------------------------- claude
+
+def agent_definitions() -> str:
+    """The harness's researcher and referee definitions as --agents JSON (works with or without the plugin)."""
+    out = {}
+    for name in ("researcher", "referee"):
+        text = (HARNESS / "agents" / f"{name}.md").read_text()
+        m = re.match(r"^---\n(.*?)\n---\n(.*)$", text, re.S)
+        if not m:
+            raise RuntimeError(f"agents/{name}.md: no frontmatter")
+        meta = dict(re.findall(r"^(\w+):\s*(.*)$", m.group(1), re.M))
+        d = {"description": meta.get("description", name), "prompt": m.group(2).strip()}
+        if meta.get("tools"):
+            d["tools"] = [t.strip() for t in meta["tools"].split(",")]
+        if meta.get("model") and meta["model"] != "inherit":
+            d["model"] = meta["model"]
+        out[name] = d
+    return json.dumps(out)
+
+
+def plugin_enabled(claude: str) -> bool:
+    """True if the research plugin is installed and enabled for headless sessions (so its hooks run)."""
+    r = sh([claude, "plugin", "list"], check=False, timeout=60)
+    block = re.search(r"❯\s*research@\S+\s*\n(?:\s+\S.*\n)*?\s+Status:\s*(.*)", r.stdout)
+    return bool(block and "enabled" in block.group(1))
+
+
+def run_claude(claude: str, agent: str, prompt: str, wt: pathlib.Path, turns: int, hours: float,
+               out: pathlib.Path, model: str | None) -> dict:
+    cmd = [claude, "-p", prompt, "--agents", agent_definitions(), "--agent", agent, "--max-turns", str(turns),
+           "--output-format", "json", "--permission-mode", "bypassPermissions"]
+    if not plugin_enabled(claude):
+        cmd += ["--plugin-dir", str(HARNESS)]   # the hooks (guard, digest, stop check) must run headless too
+    if model:
+        cmd += ["--model", model]
+    env = dict(os.environ, RESEARCH_LOOP_RUN=out.parent.name)
+    if CFG and CFG.compute["aws_profile"]:
+        env["AWS_PROFILE"] = CFG.compute["aws_profile"]
+    t0 = time.time()
+    try:
+        r = subprocess.run(cmd, cwd=str(wt), capture_output=True, text=True, timeout=hours * 3600, env=env)
+        rc, stdout, stderr = r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired as e:
+        rc, stdout, stderr = 124, (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or ""), \
+            f"timed out after {hours} h"
+    out.write_text(stdout)
+    (out.with_suffix(".stderr.txt")).write_text(stderr)
+    try:
+        res = json.loads(stdout.strip().splitlines()[-1]) if stdout.strip() else {}
+    except (ValueError, IndexError):
+        res = {}
+    res.update({"rc": rc, "seconds": round(time.time() - t0), "stderr_tail": stderr[-800:]})
+    text = f"{res.get('result', '')} {stderr[-2000:]}"
+    if res.get("is_error") or rc:
+        if AUTH_ERR.search(text):
+            raise Stop(EXIT_CREDS, f"{agent}: Claude auth error: {str(res.get('result') or stderr)[:300]}. "
+                       "Run `claude auth login`.")
+        if LIMIT_ERR.search(text):
+            raise Stop(EXIT_CREDS, f"{agent}: usage limit or rate limit: {str(res.get('result') or stderr)[:300]}")
+    return res
+
+
+RESEARCHER_PROMPT = """You are running unattended (no human will answer questions) as the researcher on
+problem {pid} of {queue}:
+
+  {problem}
+
+Linked work: {results}
+
+Write everything for this run in the folder {folder}/ (create it): RESULTS.md as your agent definition
+describes, plus your scripts and outputs. Append your entries to {attempts} with who = loop/{run_id}. Do not
+edit the queue, the ledger or the papers, and do not commit: the driver commits your folder and the attempts log
+when you finish.
+{earlier}
+Compute: {aws}. Use this machine's cores as needed (nice long runs); you have at most {hours} hours of wall clock and
+{turns} turns, so checkpoint RESULTS.md as you go: a partial result written down beats a better one lost. Do not
+ask questions; decide, and record the decision in RESULTS.md. Finish with RESULTS.md complete (status table,
+proofs, commands, failed approaches) and your final message summarising it."""
+
+REFEREE_PROMPT = """You are running unattended as the referee. Referee {folder}/RESULTS.md
+(problem {pid} of {queue}): check every claim in its status table, with your own code, as your agent definition
+says. Write REFEREE.md and referee/ in that folder. Do not edit RESULTS.md, and do not
+commit: the driver commits. Do not ask questions. Your final message is the verdict table."""
+
+
+def one_run(args, src: pathlib.Path, row: dict, aws_note: str) -> bool:
+    pid = row["id"]
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    run_id = f"{pid}-{stamp}"
+    branch = f"loop/{run_id}"
+    folder_name = f"q-{pid}-{stamp}"
+    state = CFG.data["state"]
+    folder = f"{REL + '/' if REL else ''}{state['problems']}/{folder_name}"
+    attempts_rel = f"{REL + '/' if REL else ''}{state['attempts']}"
+    queue_rel = f"{REL + '/' if REL else ''}{state['queue']}"
+    rdir = STATE / "runs" / run_id
+    earlier = earlier_runs(pid)
+    earlier_txt = ""
+    if earlier:
+        earlier_txt = ("\nEarlier unattended runs on this problem (read their reports first and build on them; "
+                       "do not repeat a failed approach without saying what is different):\n" +
+                       "\n".join(f"  - branch {e['branch']}: {e.get('summary_path')} "
+                                 f"(read files with `git show {e['branch']}:<path>`)" for e in earlier) + "\n")
+    prompt = RESEARCHER_PROMPT.format(pid=pid, problem=row["problem"], results=row["results"] or "none",
+                                      folder=folder, attempts=attempts_rel, queue=queue_rel, run_id=run_id,
+                                      aws=aws_note, hours=args.run_hours, turns=args.max_turns, earlier=earlier_txt)
+    if args.dry_run:
+        log(f"[dry-run] would run {run_id} on branch {branch} from {args.base}\n--- researcher prompt ---\n{prompt}")
+        return True
+    rdir.mkdir(parents=True, exist_ok=True)
+    set_claim(pid, run_id)
+    rec = {"run_id": run_id, "project": str(CFG.root), "problem": pid, "branch": branch, "started": stamp,
+           "folder": folder,
+           "summary_path": str(rdir / "SUMMARY.md")}
+    ok = False
+    try:
+        wt = make_worktree(src, args.base, run_id, branch)
+        rec["worktree"] = str(wt)
+        base_attempts = (wt / attempts_rel).read_text() if (wt / attempts_rel).exists() else ""
+        log(f"{run_id}: researcher starting in {wt}")
+        res = run_claude(args.claude_bin, "researcher", prompt, wt, args.max_turns, args.run_hours,
+                         rdir / "researcher.json", args.model)
+        rec["researcher"] = {k: res.get(k) for k in ("rc", "seconds", "num_turns", "total_cost_usd", "is_error",
+                                                     "subtype")}
+        rec["commit_researcher"] = commit_all(wt, f"loop {run_id}: researcher on {pid}\n\nResearch-Loop-Run: {run_id}")
+        results = wt / folder / "RESULTS.md"
+        if not results.exists():
+            rec["error"] = f"no RESULTS.md (researcher rc={res.get('rc')}, subtype={res.get('subtype')})"
+            log(f"{run_id}: {rec['error']}")
+        else:
+            log(f"{run_id}: referee starting")
+            ref = run_claude(args.claude_bin, "referee", REFEREE_PROMPT.format(folder=folder, pid=pid, queue=queue_rel), wt,
+                             args.referee_turns, args.run_hours, rdir / "referee.json", args.model)
+            rec["referee"] = {k: ref.get(k) for k in ("rc", "seconds", "num_turns", "total_cost_usd", "is_error",
+                                                      "subtype")}
+            rec["commit_referee"] = commit_all(wt, f"loop {run_id}: referee of {pid}\n\nResearch-Loop-Run: {run_id}")
+            ok = (wt / folder / "REFEREE.md").exists() and not res.get("is_error")
+            if not ok:
+                rec["error"] = "referee wrote no REFEREE.md" if res.get("rc") == 0 else "researcher reported an error"
+        # copy the run's new ATTEMPTS.md entries to the coordinator's log
+        new_att = (wt / attempts_rel).read_text() if (wt / attempts_rel).exists() else ""
+        added = new_att[len(base_attempts):] if new_att.startswith(base_attempts) else ""
+        if added.strip():
+            with open(src / attempts_rel, "a") as f:
+                f.write(f"\n<!-- from branch {branch} (research-loop) -->\n{added.strip()}\n")
+        write_summary(rdir, rec, wt, folder)
+    except Stop:
+        rec["error"] = "stopped (credentials or limit)"
+        write_summary(rdir, rec, None, folder)
+        raise
+    except Exception as e:
+        rec["error"] = f"{type(e).__name__}: {e}"
+        log(f"{run_id}: failed: {rec['error']}")
+        write_summary(rdir, rec, None, folder)
+    finally:
+        set_claim(pid, None)
+        rec["ok"] = ok
+        rec["ended"] = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        with open(STATE / "runs.jsonl", "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        with open(STATE / "INBOX.md", "a") as f:
+            f.write(f"- [ ] {rec['ended']} {pid} {'ok' if ok else 'FAILED'}: branch `{branch}`, report "
+                    f"{rdir / 'SUMMARY.md'}" + (f" ({rec.get('error')})" if rec.get("error") else "")
+                    + f" [project {CFG.root}]\n")
+    return ok
+
+
+def write_summary(rdir: pathlib.Path, rec: dict, wt: pathlib.Path | None, folder: str) -> None:
+    rdir.mkdir(parents=True, exist_ok=True)
+
+    def final(name: str) -> str:
+        try:
+            return json.loads((rdir / f"{name}.json").read_text().strip().splitlines()[-1]).get("result", "")
+        except Exception:
+            return "(none)"
+    stat = ""
+    if wt:
+        stat = sh(["git", "-C", str(wt), "diff", "--stat", "HEAD~2" if rec.get("commit_referee") else "HEAD~1"],
+                  check=False).stdout
+    lines = [f"# Research-loop run {rec['run_id']}", "",
+             f"- Problem: {rec['problem']}", f"- Branch: `{rec['branch']}` (worktree {rec.get('worktree')})",
+             f"- Folder: {folder}/", f"- Researcher: {rec.get('researcher')}",
+             f"- Referee: {rec.get('referee')}", f"- Error: {rec.get('error', 'none')}", "",
+             "To read: `git -C <coordinator worktree> show " + rec["branch"] + f":{folder}/RESULTS.md`; "
+             "to take files after reading the referee report: `git checkout " + rec["branch"] + " -- <paths>`.",
+             "", "## Researcher's final message", "", final("researcher"), "",
+             "## Referee's final message", "", final("referee"), "", "## Files changed", "", "```", stat, "```"]
+    (rdir / "SUMMARY.md").write_text("\n".join(lines))
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--once", action="store_true", help="one run, then exit")
+    p.add_argument("--max-runs", type=int, default=0, help="0 = until a stop condition")
+    p.add_argument("--problem", help="only this queue id")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--max-turns", type=int, help="researcher turns (default [loop].researcher_turns)")
+    p.add_argument("--referee-turns", type=int, help="default [loop].referee_turns")
+    p.add_argument("--run-hours", type=float, help="wall-clock limit per agent (default [loop].run_hours)")
+    p.add_argument("--max-failures", type=int, help="default [loop].max_failures")
+    p.add_argument("--model", help="model for both agents (default: the agents' own setting)")
+    p.add_argument("--claude-bin", default=shutil.which("claude") or "claude")
+    p.add_argument("--base", help="branch or commit the run worktrees start from (default [loop].base, else "
+                                  "the current branch)")
+    a = p.parse_args()
+    global CFG, REL
+    try:
+        CFG = load_config(require=True)
+    except ConfigError as e:
+        print(f"research-loop: {e}", file=sys.stderr)
+        return EXIT_USAGE
+    top = CFG.git_toplevel()
+    if top is None:
+        print("research-loop: the project is not in a git repository", file=sys.stderr)
+        return EXIT_USAGE
+    src = top.resolve()
+    REL = os.path.relpath(CFG.root, src)
+    REL = "" if REL == "." else REL
+    L = CFG.loop
+    a.max_turns = a.max_turns or int(L["researcher_turns"])
+    a.referee_turns = a.referee_turns or int(L["referee_turns"])
+    a.run_hours = a.run_hours or float(L["run_hours"])
+    a.max_failures = a.max_failures or int(L["max_failures"])
+    a.base = a.base or L["base"] or sh(["git", "-C", str(src), "branch", "--show-current"]).stdout.strip() or "HEAD"
+    queue = CFG.path("queue")
+    if not queue.exists():
+        print(f"no queue at {queue}", file=sys.stderr)
+        return EXIT_USAGE
+    tried: set = set()
+    fails = runs = 0
+    log(f"research-loop starting (source {src}, base {a.base}, queue {queue})")
+    try:
+        while True:
+            stopfile()
+            if not a.dry_run:
+                check_claude(a.claude_bin)
+            aws_note = check_aws()
+            row = next_problem(queue, tried, a.problem)
+            if row is None:
+                raise Stop(EXIT_DONE, "queue empty: no open problem left that this invocation has not tried")
+            tried.add(row["id"])
+            ok = one_run(a, src, row, aws_note)
+            runs += 1
+            fails = 0 if ok else fails + 1
+            if fails >= a.max_failures:
+                raise Stop(EXIT_FAILS, f"{fails} runs in a row failed; see {STATE / 'driver.log'}")
+            if a.once or (a.max_runs and runs >= a.max_runs):
+                raise Stop(EXIT_DONE, f"done: {runs} run(s)")
+    except Stop as s:
+        log(f"research-loop stopping: {s.why}")
+        return s.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
