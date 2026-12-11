@@ -1,0 +1,157 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DescribeInUsEast1",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:DescribeInstances",
+        "ec2:DescribeInstanceStatus",
+        "ec2:DescribeInstanceTypes",
+        "ec2:DescribeImages",
+        "ec2:DescribeVpcs",
+        "ec2:DescribeSubnets",
+        "ec2:DescribeSecurityGroups",
+        "ec2:DescribeKeyPairs",
+        "ec2:DescribeAvailabilityZones",
+        "ec2:DescribeSpotPriceHistory"
+      ],
+      "Resource": "*",
+      "Condition": {"StringEquals": {"aws:RequestedRegion": "us-east-1"}}
+    },
+    {
+      "Sid": "AmazonLinuxAmiParameters",
+      "Effect": "Allow",
+      "Action": "ssm:GetParameter",
+      "Resource": [
+        "arn:aws:ssm:us-east-1::parameter/aws/service/ami-amazon-linux-latest/*",
+        "arn:aws:ssm:us-east-1:ACCOUNT_ID:parameter/aws/service/ami-amazon-linux-latest/*"
+      ]
+    },
+    {
+      "Sid": "LaunchOnlyTaggedCpuInstancesWithImdsv2",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:us-east-1:ACCOUNT_ID:instance/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/purpose": "research",
+          "ec2:MetadataHttpTokens": "required"
+        },
+        "StringLike": {
+          "ec2:InstanceType": ["c5*", "c6*", "c7*", "c8*", "m6*", "m7*", "m8*", "r6*", "r7*", "r8*", "t3*", "t4g*"]
+        },
+        "ForAllValues:StringEquals": {"aws:TagKeys": ["Name", "purpose", "rjob"]},
+        "Null": {"aws:TagKeys": "false"}
+      }
+    },
+    {
+      "Sid": "LaunchFromAmazonImages",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:us-east-1::image/*",
+      "Condition": {"StringEquals": {"ec2:Owner": "amazon"}}
+    },
+    {
+      "Sid": "LaunchSupportingResources",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": [
+        "arn:aws:ec2:us-east-1:ACCOUNT_ID:volume/*",
+        "arn:aws:ec2:us-east-1:ACCOUNT_ID:network-interface/*",
+        "arn:aws:ec2:us-east-1:ACCOUNT_ID:security-group/*",
+        "arn:aws:ec2:us-east-1:ACCOUNT_ID:subnet/*",
+        "arn:aws:ec2:us-east-1:ACCOUNT_ID:spot-instances-request/*",
+        "arn:aws:ec2:us-east-1:ACCOUNT_ID:key-pair/ec2run-ed25519"
+      ]
+    },
+    {
+      "Sid": "TagOnlyWhenCreating",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": [
+        "arn:aws:ec2:us-east-1:ACCOUNT_ID:instance/*",
+        "arn:aws:ec2:us-east-1:ACCOUNT_ID:volume/*",
+        "arn:aws:ec2:us-east-1:ACCOUNT_ID:security-group/*"
+      ],
+      "Condition": {"StringEquals": {"ec2:CreateAction": ["RunInstances", "CreateSecurityGroup"]}}
+    },
+    {
+      "Sid": "ControlOnlyResearchInstances",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:TerminateInstances",
+        "ec2:StopInstances",
+        "ec2:StartInstances",
+        "ec2:ModifyInstanceAttribute"
+      ],
+      "Resource": "arn:aws:ec2:us-east-1:ACCOUNT_ID:instance/*",
+      "Condition": {"StringEquals": {"aws:ResourceTag/purpose": "research"}}
+    },
+    {
+      "Sid": "CreateTaggedSecurityGroup",
+      "Effect": "Allow",
+      "Action": "ec2:CreateSecurityGroup",
+      "Resource": "arn:aws:ec2:us-east-1:ACCOUNT_ID:security-group/*",
+      "Condition": {"StringEquals": {"aws:RequestTag/purpose": "research"}}
+    },
+    {
+      "Sid": "CreateSecurityGroupInAnyVpc",
+      "Effect": "Allow",
+      "Action": "ec2:CreateSecurityGroup",
+      "Resource": "arn:aws:ec2:us-east-1:ACCOUNT_ID:vpc/*"
+    },
+    {
+      "Sid": "EditIngressOfResearchSecurityGroups",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:AuthorizeSecurityGroupIngress",
+        "ec2:RevokeSecurityGroupIngress"
+      ],
+      "Resource": "arn:aws:ec2:us-east-1:ACCOUNT_ID:security-group/*",
+      "Condition": {"StringEquals": {"aws:ResourceTag/purpose": "research"}}
+    },
+    {
+      "Sid": "IngressRuleResources",
+      "Effect": "Allow",
+      "Action": "ec2:AuthorizeSecurityGroupIngress",
+      "Resource": "arn:aws:ec2:us-east-1:ACCOUNT_ID:security-group-rule/*"
+    },
+    {
+      "Sid": "ImportTheEc2runKey",
+      "Effect": "Allow",
+      "Action": "ec2:ImportKeyPair",
+      "Resource": "arn:aws:ec2:us-east-1:ACCOUNT_ID:key-pair/ec2run-ed25519"
+    },
+    {
+      "Sid": "JobBucket",
+      "Effect": "Allow",
+      "Action": [
+        "s3:CreateBucket",
+        "s3:ListBucket",
+        "s3:PutBucketPublicAccessBlock",
+        "s3:PutBucketTagging"
+      ],
+      "Resource": "arn:aws:s3:::research-jobs-ACCOUNT_ID"
+    },
+    {
+      "Sid": "JobObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject"
+      ],
+      "Resource": "arn:aws:s3:::research-jobs-ACCOUNT_ID/*"
+    },
+    {
+      "Sid": "ReadCostData",
+      "Effect": "Allow",
+      "Action": [
+        "ce:GetCostAndUsage",
+        "aws-portal:ViewBilling",
+        "pricing:GetProducts"
+      ],
+      "Resource": "*"
+    }
+  ]
+}

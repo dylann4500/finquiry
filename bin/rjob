@@ -1,0 +1,847 @@
+#!/usr/bin/env python3
+"""rjob: batch jobs on EC2 on top of ec2run, for agents that must not babysit a machine.
+
+    rjob init                                   # once: bucket, key, security group
+    rjob submit --name N --type T [--spot] --hours H --dir LOCAL --cmd "..." \
+                              --outputs GLOB [--outputs GLOB ...] [--exclude PAT ...] [--setup "..."]
+    rjob status [N] [--json]                    # machine-readable state
+    rjob wait N [--timeout S] [--json]          # blocks until the job ends
+    rjob fetch N LOCAL                          # outputs, log and status.json
+    rjob logs N [--tail K]
+    rjob down N                                 # cancel: terminate the machine now
+    rjob spend [--json] [--actual]              # the spend ledger (and Cost Explorer)
+
+`submit` launches a machine (tagged purpose=research and rjob=N), pushes LOCAL to ~/work, and
+starts the command detached. When the command exits, the machine uploads outputs.tar.gz (the
+files matching --outputs, relative to ~/work), job.log and status.json (exit code, start and
+end times) to s3://BUCKET/jobs/<N>-<stamp>/ through presigned URLs, then powers itself off;
+power-off terminates it. Every machine also powers off after --hours whatever happens, and
+`status`/`wait` terminate a machine still up ten minutes after its job ended.
+
+To wait without polling in your own context, run `rjob wait N` as ONE background command; you
+are notified when it exits. Exit codes: 0 job succeeded, 1 job failed (non-zero exit), 4 job
+lost (machine gone without a status: spot reclaim, timer, crash), 3 AWS credentials missing,
+expired or root (stop and report to the owner; never retry in a loop), 5 AWS unreachable or
+refused, 6 wait timed out, 2 usage error.
+
+Settings, from research.toml's [compute] when the working directory is in a project, else from
+the environment: aws_profile (AWS_PROFILE; default `research`, an IAM user created for agents
+with the least-privilege policy in docs/aws-research-agent-policy.json), region (EC2RUN_REGION;
+default us-east-1) and bucket (RJOB_BUCKET; default research-jobs-<account id>). rjob refuses
+root credentials. State: ~/.rjob/jobs/N.json; spend ledger: ~/.rjob/spend.csv (append-only). Each
+job is also registered as `rjob-N` in ~/.ec2run, so `ec2run ssh|exec|pull rjob-N` work while it runs.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import csv
+import datetime as dt
+import fcntl
+import hashlib
+import hmac
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import re
+import shlex
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "lib"))
+from rh.config import ConfigError, load as _load_config  # noqa: E402
+
+try:
+    _CFG = _load_config()
+except ConfigError as _e:
+    sys.exit(f"rjob: {_e}")
+_COMPUTE = _CFG.compute if _CFG.file is not None else {}
+if _COMPUTE.get("aws_profile"):
+    os.environ["AWS_PROFILE"] = _COMPUTE["aws_profile"]
+os.environ.setdefault("AWS_PROFILE", "research")
+REGION = os.environ.get("EC2RUN_REGION") or _COMPUTE.get("region") or "us-east-1"
+os.environ["EC2RUN_REGION"] = REGION
+if _COMPUTE.get("bucket"):
+    os.environ.setdefault("RJOB_BUCKET", _COMPUTE["bucket"])
+HOME = pathlib.Path(os.environ.get("RJOB_HOME", pathlib.Path.home() / ".rjob"))
+JOBS = HOME / "jobs"
+LEDGER = HOME / "spend.csv"
+LEDGER_COLS = ["ts_utc", "event", "job", "instance_id", "instance_type", "market", "price_usd_per_h",
+               "hours", "est_cost_usd", "note"]
+SG_NAME = "rjob-ssh"
+GRACE_S = 600          # a machine still running this long after its job ended is terminated
+DEFAULT_EXCLUDES = [".git", ".lake", "__pycache__", "node_modules", ".venv", "*.olean"]
+# Fallback on-demand prices (USD per vCPU-hour, us-east-1 Linux) when the Pricing API is refused.
+FALLBACK_PER_VCPU = {"c7g": 0.03625, "c7gn": 0.0624, "c8g": 0.03988, "c7a": 0.05131, "c7i": 0.04463,
+                     "m7g": 0.04080, "m7a": 0.05796, "m7i": 0.05040, "r7g": 0.05355, "c6g": 0.034,
+                     "c6a": 0.0383, "c6i": 0.0425, "t4g": 0.0168}
+
+EXIT_OK, EXIT_JOBFAIL, EXIT_USAGE, EXIT_CREDS, EXIT_LOST, EXIT_AWS, EXIT_TIMEOUT = 0, 1, 2, 3, 4, 5, 6
+
+
+def die(msg: str, code: int = EXIT_AWS) -> None:
+    sys.stderr.write(f"rjob: {msg}\n")
+    sys.exit(code)
+
+
+def _load_ec2run():
+    spec = importlib.util.spec_from_file_location("ec2run", HERE.parent / "lib" / "ec2run.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+ec2run = _load_ec2run()
+
+
+# ------------------------------------------------------------------------------------------ AWS
+
+CRED_PATTERNS = ("could not be found", "Unable to locate credentials", "ExpiredToken", "InvalidClientTokenId",
+                 "SignatureDoesNotMatch", "UnrecognizedClient", "AuthFailure", "expired", "InvalidAccessKeyId",
+                 "security token included in the request is invalid", "aws login", "sso login")
+
+
+def aws_raw(*args: str, out: bool = True) -> tuple[int, object, str]:
+    cmd = ["aws", "--region", REGION, *args]
+    if out:
+        cmd += ["--output", "json"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        return 124, None, "aws CLI timed out"
+    data = None
+    if out and r.returncode == 0 and r.stdout.strip():
+        try:
+            data = json.loads(r.stdout)
+        except ValueError:
+            data = None
+    return r.returncode, data if out else r.stdout, r.stderr.strip()
+
+
+def classify_failure(err: str) -> int:
+    return EXIT_CREDS if any(p.lower() in err.lower() for p in CRED_PATTERNS) else EXIT_AWS
+
+
+def aws(*args: str, out: bool = True):
+    rc, data, err = aws_raw(*args, out=out)
+    if rc:
+        code = classify_failure(err)
+        if code == EXIT_CREDS:
+            creds_fail(err)
+        die(f"aws {' '.join(args[:2])} failed: {err}", code)
+    return data
+
+
+def creds_fail(err: str) -> None:
+    prof = os.environ.get("AWS_PROFILE")
+    die(f"AWS credentials for profile '{prof}' are missing, expired or invalid:\n  {err}\n"
+        "Stop and report this to the owner; do not retry, loop, or try other credentials. "
+        f"Fix (the owner, once): `aws configure --profile {prof}` with the research IAM user's access key.",
+        EXIT_CREDS)
+
+
+_IDENTITY: dict | None = None
+
+
+def require_creds() -> dict:
+    """Check the credentials once per process: present, valid, and not the root user."""
+    global _IDENTITY
+    if _IDENTITY is not None:
+        return _IDENTITY
+    rc, data, err = aws_raw("sts", "get-caller-identity")
+    if rc:
+        if classify_failure(err) == EXIT_CREDS:
+            creds_fail(err)
+        die(f"AWS unreachable or refused: {err}", EXIT_AWS)
+    if str(data.get("Arn", "")).endswith(":root"):
+        die("refusing to run with the account's root credentials. Use the research IAM user "
+            "(set [compute].aws_profile or AWS_PROFILE). Stop and report this to the owner.", EXIT_CREDS)
+    _IDENTITY = data
+    return data
+
+
+def bucket() -> str:
+    return os.environ.get("RJOB_BUCKET") or f"research-jobs-{require_creds()['Account']}"
+
+
+def export_creds() -> dict:
+    rc, data, err = aws_raw("configure", "export-credentials", "--format", "process")
+    if rc or not data:
+        creds_fail(err or "export-credentials returned nothing")
+    return data
+
+
+def presign_put(bkt: str, key: str, expires: int, creds: dict, region: str = REGION,
+                now: dt.datetime | None = None) -> str:
+    """A SigV4 query-string presigned PUT URL (S3 virtual-hosted style). expires <= 604800."""
+    t = now or dt.datetime.now(dt.timezone.utc)
+    amz_date, day = t.strftime("%Y%m%dT%H%M%SZ"), t.strftime("%Y%m%d")
+    host = f"{bkt}.s3.amazonaws.com" if region == "us-east-1" else f"{bkt}.s3.{region}.amazonaws.com"
+    scope = f"{day}/{region}/s3/aws4_request"
+    q = {"X-Amz-Algorithm": "AWS4-HMAC-SHA256", "X-Amz-Credential": f"{creds['AccessKeyId']}/{scope}",
+         "X-Amz-Date": amz_date, "X-Amz-Expires": str(int(expires)), "X-Amz-SignedHeaders": "host"}
+    if creds.get("SessionToken"):
+        q["X-Amz-Security-Token"] = creds["SessionToken"]
+    enc = lambda s: urllib.parse.quote(s, safe="-_.~")
+    uri = "/" + "/".join(enc(seg) for seg in key.split("/"))
+    query = "&".join(f"{enc(k)}={enc(v)}" for k, v in sorted(q.items()))
+    creq = "\n".join(["PUT", uri, query, f"host:{host}\n", "host", "UNSIGNED-PAYLOAD"])
+    sts = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(creq.encode()).hexdigest()])
+    k = ("AWS4" + creds["SecretAccessKey"]).encode()
+    for part in (day, region, "s3", "aws4_request"):
+        k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+    sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+    return f"https://{host}{uri}?{query}&X-Amz-Signature={sig}"
+
+
+def s3_get(key: str, dest: str | None = None) -> bytes | None:
+    """Download s3://bucket/key to dest (or return the bytes); None if it does not exist."""
+    target = dest or tempfile.mktemp(prefix="rjob-")
+    rc, _, err = aws_raw("s3", "cp", "--only-show-errors", f"s3://{bucket()}/{key}", target, out=False)
+    if rc:
+        if "404" in err or "Not Found" in err or "does not exist" in err or "NoSuchKey" in err:
+            return None
+        if classify_failure(err) == EXIT_CREDS:
+            creds_fail(err)
+        die(f"s3 download of {key} failed: {err}")
+    if dest:
+        return b""
+    data = pathlib.Path(target).read_bytes()
+    os.unlink(target)
+    return data
+
+
+# ------------------------------------------------------------------------------------- prices
+
+def ondemand_price(itype: str) -> tuple[float | None, str]:
+    rc, data, _ = aws_raw("pricing", "get-products", "--service-code", "AmazonEC2",
+                          "--filters",
+                          f"Type=TERM_MATCH,Field=instanceType,Value={itype}",
+                          "Type=TERM_MATCH,Field=regionCode,Value=us-east-1",
+                          "Type=TERM_MATCH,Field=operatingSystem,Value=Linux",
+                          "Type=TERM_MATCH,Field=tenancy,Value=Shared",
+                          "Type=TERM_MATCH,Field=preInstalledSw,Value=NA",
+                          "Type=TERM_MATCH,Field=capacitystatus,Value=Used")
+    try:
+        for item in (data or {}).get("PriceList", []):
+            prod = json.loads(item)
+            for term in prod["terms"]["OnDemand"].values():
+                for dim in term["priceDimensions"].values():
+                    usd = float(dim["pricePerUnit"]["USD"])
+                    if usd > 0:
+                        return usd, "pricing-api"
+    except Exception:
+        pass
+    fam = itype.split(".")[0]
+    rc2, info, _ = aws_raw("ec2", "describe-instance-types", "--instance-types", itype)
+    try:
+        vcpu = info["InstanceTypes"][0]["VCpuInfo"]["DefaultVCpus"]
+        if fam in FALLBACK_PER_VCPU:
+            return round(FALLBACK_PER_VCPU[fam] * vcpu, 4), "fallback-per-vcpu-estimate"
+    except Exception:
+        pass
+    return None, "unknown"
+
+
+def spot_price(itype: str, az: str | None) -> tuple[float | None, str]:
+    args = ["ec2", "describe-spot-price-history", "--instance-types", itype, "--product-descriptions",
+            "Linux/UNIX", "--start-time", dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")]
+    if az:
+        args += ["--availability-zone", az]
+    rc, data, _ = aws_raw(*args)
+    try:
+        prices = [float(p["SpotPrice"]) for p in data["SpotPriceHistory"]]
+        if prices:
+            return max(prices), "spot-price-history"
+    except Exception:
+        pass
+    return None, "unknown"
+
+
+# ------------------------------------------------------------------------------------- ledger
+
+def ledger_append(row: dict) -> None:
+    HOME.mkdir(parents=True, exist_ok=True)
+    new = not LEDGER.exists()
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=LEDGER_COLS)
+    if new:
+        w.writeheader()
+    w.writerow({k: row.get(k, "") for k in LEDGER_COLS})
+    with open(LEDGER, "a") as f:
+        f.write(buf.getvalue())
+
+
+def ledger_rows() -> list[dict]:
+    if not LEDGER.exists():
+        return []
+    with open(LEDGER) as f:
+        return list(csv.DictReader(f))
+
+
+def usd(x: float) -> str:
+    return f"${x:.2f}" if abs(x) >= 1 else f"${x:.4f}"
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(s: str) -> float:
+    return dt.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
+
+
+# --------------------------------------------------------------------------------------- jobs
+
+def job_path(name: str) -> pathlib.Path:
+    return JOBS / f"{name}.json"
+
+
+def load_job(name: str) -> dict:
+    p = job_path(name)
+    if not p.exists():
+        die(f"no job called {name} (see `rjob status`)", EXIT_USAGE)
+    return json.loads(p.read_text())
+
+
+def save_job(job: dict) -> None:
+    JOBS.mkdir(parents=True, exist_ok=True)
+    tmp = job_path(job["name"]).with_suffix(".tmp")
+    tmp.write_text(json.dumps(job, indent=1))
+    os.replace(tmp, job_path(job["name"]))
+
+
+def ec2run_register(job: dict) -> None:
+    ec2run.STATE.mkdir(exist_ok=True)
+    (ec2run.STATE / f"rjob-{job['name']}.json").write_text(json.dumps(
+        {"id": job["instance_id"], "ip": job.get("ip"), "type": job["type"], "spot": job["spot"],
+         "until": job["launched"] + job["hours"] * 3600}))
+
+
+def ec2run_unregister(job: dict) -> None:
+    try:
+        (ec2run.STATE / f"rjob-{job['name']}.json").unlink()
+    except FileNotFoundError:
+        pass
+
+
+RUNNER = r"""#!/bin/bash
+# rjob runner (written by rjob). Runs the job, uploads outputs, log and status, powers off.
+J=$HOME/rjob
+NAME=$(cat $J/name)
+put() {  # put FILE URLFILE
+  for i in 1 2 3 4 5 6; do
+    curl -sS --fail -X PUT -T "$1" "$(cat "$2")" -o /dev/null && return 0
+    sleep $((i * 5))
+  done
+  echo "upload of $1 failed" >> $J/runner.log; return 1
+}
+status() {  # status STATE EXIT_CODE END
+  printf '{"job": "%s", "state": "%s", "exit_code": %s, "start": "%s", "end": "%s", "host": "%s", "outputs": %s, "outputs_bytes": %s}\n' \
+    "$NAME" "$1" "$2" "$START" "$3" "$(hostname)" "${NFILES:-0}" "${NBYTES:-0}" > $J/status.json
+  put $J/status.json $J/url_status
+}
+START=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+status running null ""
+cd $HOME/work
+if [ -s $J/setup ]; then bash -l $J/setup > $J/job.log 2>&1 < /dev/null; fi
+bash -l $J/cmd >> $J/job.log 2>&1 < /dev/null
+RC=$?
+END=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+cd $HOME/work
+shopt -s globstar nullglob dotglob
+FILES=()
+declare -A SEEN
+while IFS= read -r g; do
+  [ -z "$g" ] && continue
+  for f in $g; do  # regular files only, each once (a directory or a repeat would be stored twice)
+    if [ -f "$f" ] && [ -z "${SEEN[$f]:-}" ]; then SEEN[$f]=1; FILES+=("$f"); fi
+  done
+done < $J/outputs
+if [ ${#FILES[@]} -gt 0 ]; then tar czf $J/outputs.tar.gz -- "${FILES[@]}"; else tar czf $J/outputs.tar.gz -T /dev/null; fi
+NFILES=${#FILES[@]}
+NBYTES=$(wc -c < $J/outputs.tar.gz | tr -d " ")
+put $J/outputs.tar.gz $J/url_outputs
+put $J/job.log $J/url_log
+status done $RC "$END"
+sync
+sudo shutdown -h now
+"""
+
+USER_DATA = """#!/bin/bash
+shutdown -h +{minutes}
+dnf install -y python3-pip rsync tmux git htop tar gzip >/var/log/ec2run-setup.log 2>&1
+pip3 install uv >>/var/log/ec2run-setup.log 2>&1
+sudo -u {user} -i uv python install 3.13 >>/var/log/ec2run-setup.log 2>&1
+touch /var/tmp/ec2run-ready
+"""
+
+
+def ensure_sg() -> str:
+    """rjob's own security group (tagged purpose=research): SSH from this machine's address only."""
+    vpc = aws("ec2", "describe-vpcs", "--filters", "Name=isDefault,Values=true")["Vpcs"][0]["VpcId"]
+    found = aws("ec2", "describe-security-groups", "--filters", f"Name=group-name,Values={SG_NAME}",
+                f"Name=vpc-id,Values={vpc}")["SecurityGroups"]
+    if found:
+        sg, old = found[0]["GroupId"], found[0].get("IpPermissions", [])
+    else:
+        sg = aws("ec2", "create-security-group", "--group-name", SG_NAME, "--vpc-id", vpc,
+                 "--description", "rjob: SSH from the owner's machine only",
+                 "--tag-specifications",
+                 "ResourceType=security-group,Tags=[{Key=purpose,Value=research},{Key=Name,Value=rjob-ssh}]")["GroupId"]
+        old = []
+    ip = urllib.request.urlopen("https://checkip.amazonaws.com", timeout=10).read().decode().strip()
+    want = f"{ip}/32"
+    cidrs = [r["CidrIp"] for p in old for r in p.get("IpRanges", [])]
+    if cidrs != [want]:
+        if old:
+            aws("ec2", "revoke-security-group-ingress", "--group-id", sg, "--ip-permissions", json.dumps(old), out=False)
+        aws("ec2", "authorize-security-group-ingress", "--group-id", sg, "--protocol", "tcp", "--port", "22",
+            "--cidr", want, out=False)
+    return sg
+
+
+def latest_ami(arch: str) -> str:
+    """Amazon Linux 2023 AMI: the public SSM parameter, or the newest Amazon-owned image if SSM is refused."""
+    rc, data, err = aws_raw("ssm", "get-parameter", "--name", ec2run.AMI_PARAM[arch])
+    if rc == 0:
+        return data["Parameter"]["Value"]
+    imgs = aws("ec2", "describe-images", "--owners", "amazon", "--filters",
+               f"Name=name,Values=al2023-ami-2023.*-kernel-*-{arch}", "Name=state,Values=available",
+               "Name=architecture,Values=" + arch)["Images"]
+    imgs = [i for i in imgs if "minimal" not in i["Name"]]
+    if not imgs:
+        die(f"no Amazon Linux 2023 image found for {arch} (SSM said: {err})")
+    return max(imgs, key=lambda i: i["CreationDate"])["ImageId"]
+
+
+def cmd_init(a) -> None:
+    ident = require_creds()
+    b = bucket()
+    rc, _, err = aws_raw("s3api", "head-bucket", "--bucket", b, out=False)
+    if rc:
+        aws("s3api", "create-bucket", "--bucket", b)
+        print(f"created bucket {b}")
+    for what, args in (("block public access", ["put-public-access-block", "--bucket", b,
+                                               "--public-access-block-configuration",
+                                               "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,"
+                                               "RestrictPublicBuckets=true"]),
+                       ("tag purpose=research", ["put-bucket-tagging", "--bucket", b, "--tagging",
+                                                 "TagSet=[{Key=purpose,Value=research}]"])):
+        rc, _, err = aws_raw("s3api", *args, out=False)
+        if rc:
+            print(f"note: could not {what} on {b} ({err.split(':')[-1].strip()[:120]}); "
+                  "buckets made in the console block public access by default")
+    ec2run.ensure_key()
+    sg = ensure_sg()
+    print(f"rjob ready: identity {ident['Arn']}, bucket s3://{b}, security group {sg}, key {ec2run.KEYNAME}")
+
+
+def cmd_submit(a) -> None:
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,40}$", a.name):
+        die("--name: letters, digits, - and _ only (at most 41 characters)", EXIT_USAGE)
+    if job_path(a.name).exists():
+        die(f"job {a.name} exists; pick another name (old jobs stay in the ledger)", EXIT_USAGE)
+    local = pathlib.Path(a.dir).expanduser().resolve()
+    if not local.is_dir():
+        die(f"--dir {a.dir} is not a folder", EXIT_USAGE)
+    if not 0.05 <= a.hours <= 72:
+        die("--hours must be between 0.05 and 72", EXIT_USAGE)
+    require_creds()
+    b = bucket()
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    prefix = f"jobs/{a.name}-{stamp}"
+    creds = export_creds()
+    expires = min(604800, int(a.hours * 3600) + 7200)
+    urls = {k: presign_put(b, f"{prefix}/{f}", expires, creds)
+            for k, f in (("status", "status.json"), ("outputs", "outputs.tar.gz"), ("log", "job.log"))}
+    if creds.get("SessionToken") and creds.get("Expiration"):
+        sys.stderr.write("rjob: warning: these are temporary credentials; uploads fail after "
+                         f"{creds['Expiration']}. The research IAM user's keys do not expire.\n")
+
+    arch = aws("ec2", "describe-instance-types", "--instance-types", a.type)["InstanceTypes"][0][
+        "ProcessorInfo"]["SupportedArchitectures"]
+    arch = "arm64" if "arm64" in arch else "x86_64"
+    ami = latest_ami(arch)
+    ec2run.ensure_key()
+    sg = ensure_sg()
+    with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
+        f.write(USER_DATA.format(minutes=max(3, int(a.hours * 60)), user=ec2run.USER))
+        ud = f.name
+    tags = f"Tags=[{{Key=Name,Value=rjob-{a.name}}},{{Key=purpose,Value=research}},{{Key=rjob,Value={a.name}}}]"
+    args = ["ec2", "run-instances", "--image-id", ami, "--instance-type", a.type, "--key-name", ec2run.KEYNAME,
+            "--security-group-ids", sg, "--instance-initiated-shutdown-behavior", "terminate",
+            "--metadata-options", "HttpTokens=required",
+            "--block-device-mappings",
+            f"DeviceName=/dev/xvda,Ebs={{VolumeSize={a.disk},VolumeType=gp3,DeleteOnTermination=true}}",
+            "--tag-specifications", f"ResourceType=instance,{tags}", f"ResourceType=volume,{tags}",
+            "--user-data", f"file://{ud}"]
+    if a.spot:
+        args += ["--instance-market-options",
+                 "MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate}"]
+    inst = aws(*args)["Instances"][0]
+    os.unlink(ud)
+    iid = inst["InstanceId"]
+    launched = time.time()
+    job = {"name": a.name, "instance_id": iid, "type": a.type, "spot": a.spot, "hours": a.hours,
+           "launched": launched, "bucket": b, "prefix": prefix, "ip": None, "state": "starting",
+           "cmd": a.cmd, "outputs": a.outputs, "dir": str(local), "logged_end": False}
+    save_job(job)
+    print(f"{a.name}: {iid} ({a.type}, {'spot' if a.spot else 'on-demand'}, powers off after {a.hours} h at the latest)")
+    aws("ec2", "wait", "instance-running", "--instance-ids", iid, out=False)
+    d = aws("ec2", "describe-instances", "--instance-ids", iid)["Reservations"][0]["Instances"][0]
+    job["ip"] = d.get("PublicIpAddress")
+    job["az"] = d.get("Placement", {}).get("AvailabilityZone")
+    price, src = spot_price(a.type, job["az"]) if a.spot else ondemand_price(a.type)
+    job["price"], job["price_source"] = price, src
+    save_job(job)
+    ledger_append({"ts_utc": now_iso(), "event": "launch", "job": a.name, "instance_id": iid, "instance_type": a.type,
+                   "market": "spot" if a.spot else "on-demand", "price_usd_per_h": price if price is not None else "",
+                   "hours": a.hours, "est_cost_usd": round(price * a.hours, 4) if price is not None else "",
+                   "note": f"cap (powers off by then); price from {src}"})
+    ec2run_register(job)
+    try:
+        for _ in range(72):
+            r = subprocess.run(ec2run.ssh_base(job["ip"]) + ["test -f /var/tmp/ec2run-ready"], capture_output=True)
+            if r.returncode == 0:
+                break
+            time.sleep(10)
+        else:
+            raise RuntimeError("machine setup not finished after 12 min (see /var/log/ec2run-setup.log)")
+        excl = [x for p in DEFAULT_EXCLUDES + a.exclude for x in ("--exclude", p)]
+        subprocess.run(["rsync", "-az", *excl, "-e", ec2run.rsync_ssh(), str(local) + "/",
+                        f"{ec2run.USER}@{job['ip']}:work/"], check=True)
+        with tempfile.TemporaryDirectory() as td:
+            t = pathlib.Path(td)
+            (t / "run.sh").write_text(RUNNER)
+            (t / "name").write_text(a.name)
+            (t / "cmd").write_text(a.cmd + "\n")
+            (t / "setup").write_text((a.setup or "") + "\n" if a.setup else "")
+            (t / "outputs").write_text("\n".join(a.outputs) + "\n")
+            for k, u in urls.items():
+                (t / f"url_{k}").write_text(u)
+            subprocess.run(["rsync", "-a", "-e", ec2run.rsync_ssh(), f"{td}/", f"{ec2run.USER}@{job['ip']}:rjob/"],
+                           check=True)
+        subprocess.run(ec2run.ssh_base(job["ip"]) + [
+            "chmod 600 ~/rjob/url_*; nohup setsid bash ~/rjob/run.sh > ~/rjob/runner.log 2>&1 < /dev/null &"],
+            check=True)
+    except Exception as e:
+        sys.stderr.write(f"rjob: submit failed after launch ({e}); terminating {iid}\n")
+        aws_raw("ec2", "terminate-instances", "--instance-ids", iid)
+        job["state"] = "failed-to-start"
+        save_job(job)
+        reconcile(job)
+        sys.exit(EXIT_AWS)
+    job["state"] = "running"
+    save_job(job)
+    print(f"{a.name}: running; outputs go to s3://{b}/{prefix}/\n"
+          f"  wait (as one background command): rjob wait {a.name}")
+
+
+def instance_info(iid: str) -> dict:
+    rc, data, err = aws_raw("ec2", "describe-instances", "--instance-ids", iid)
+    if rc:
+        if "InvalidInstanceID" in err:
+            return {"state": "gone"}
+        if classify_failure(err) == EXIT_CREDS:
+            creds_fail(err)
+        die(f"describe-instances failed: {err}")
+    try:
+        i = data["Reservations"][0]["Instances"][0]
+    except (KeyError, IndexError):
+        return {"state": "gone"}
+    return {"state": i["State"]["Name"], "reason": i.get("StateTransitionReason", ""),
+            "code": (i.get("StateReason") or {}).get("Code", ""), "lifecycle": i.get("InstanceLifecycle", "on-demand")}
+
+
+def remote_status(job: dict) -> dict | None:
+    raw = s3_get(f"{job['prefix']}/status.json")
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
+def reconcile(job: dict) -> dict:
+    """Work out a job's state, enforce power-off, and write its end row to the ledger once."""
+    st = remote_status(job)
+    inst = instance_info(job["instance_id"])
+    alive = inst["state"] in ("pending", "running", "stopping", "stopped")
+    now = time.time()
+    note = ""
+    if st and st.get("state") == "done":
+        state = "done"
+        end_t = parse_iso(st["end"]) if st.get("end") else now
+        if alive and now - end_t > GRACE_S:
+            aws_raw("ec2", "terminate-instances", "--instance-ids", job["instance_id"])
+            note = "rjob terminated it: still up 10 min after the job ended"
+    elif job.get("state") == "cancelled":
+        state, end_t = "cancelled", job.get("cancelled_at", now)
+    elif job.get("state") == "failed-to-start":
+        state, end_t = "failed-to-start", now
+    elif alive:
+        state = "running" if st else "starting"
+        end_t = None
+        if now > job["launched"] + job["hours"] * 3600 + 900:
+            aws_raw("ec2", "terminate-instances", "--instance-ids", job["instance_id"])
+            note = "rjob terminated it: past its --hours timer"
+    else:
+        state = "lost"
+        end_t = min(now, job["launched"] + job["hours"] * 3600)
+        note = "spot reclaimed" if "Spot" in inst.get("code", "") else (inst.get("reason") or "machine gone without a status")
+    job["state"] = state
+    job["instance_state"] = inst["state"]
+    if st:
+        job["remote"] = st
+    if state in ("done", "lost", "cancelled", "failed-to-start") and not job.get("logged_end"):
+        with job_lock(job["name"]):
+            on_disk = json.loads(job_path(job["name"]).read_text()) if job_path(job["name"]).exists() else {}
+            if on_disk.get("logged_end"):   # another rjob process logged it first
+                job["logged_end"], job["hours_used"] = True, on_disk.get("hours_used")
+            else:
+                log_end(job, state, end_t or now, note)
+    save_job(job)
+    return job
+
+
+@contextlib.contextmanager
+def job_lock(name: str):
+    JOBS.mkdir(parents=True, exist_ok=True)
+    with open(JOBS / f"{name}.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def log_end(job: dict, state: str, end_t: float, note: str) -> None:
+    """Write the job's single end row to the ledger (caller holds job_lock)."""
+    hours = max(0.0, (end_t - job["launched"]) / 3600 + 0.03)  # + shutdown time
+    price = job.get("price")
+    ledger_append({"ts_utc": now_iso(), "event": "end", "job": job["name"], "instance_id": job["instance_id"],
+                   "instance_type": job["type"], "market": "spot" if job["spot"] else "on-demand",
+                   "price_usd_per_h": price if price is not None else "", "hours": round(hours, 4),
+                   "est_cost_usd": round(price * hours, 4) if price is not None else "",
+                   "note": f"{state}" + (f"; {note}" if note else "")})
+    job["logged_end"] = True
+    job["hours_used"] = round(hours, 4)
+    ec2run_unregister(job)
+    save_job(job)
+
+
+def summary(job: dict) -> dict:
+    r = job.get("remote") or {}
+    used = job.get("hours_used") or round((time.time() - job["launched"]) / 3600, 4)
+    price = job.get("price")
+    return {"name": job["name"], "state": job["state"], "exit_code": r.get("exit_code"),
+            "start": r.get("start"), "end": r.get("end"), "instance_id": job["instance_id"],
+            "instance_state": job.get("instance_state"), "type": job["type"],
+            "market": "spot" if job["spot"] else "on-demand", "price_usd_per_h": price,
+            "hours_used": used, "est_cost_usd": round(price * used, 4) if price is not None else None,
+            "s3": f"s3://{job['bucket']}/{job['prefix']}/", "outputs": r.get("outputs")}
+
+
+def cmd_status(a) -> None:
+    require_creds()
+    names = [a.name] if a.name else sorted(p.stem for p in JOBS.glob("*.json"))
+    rows = [summary(reconcile(load_job(n))) for n in names]
+    if a.json:
+        print(json.dumps(rows[0] if a.name else rows, indent=1))
+        return
+    if not rows:
+        print("no jobs")
+    for s in rows:
+        ec = "" if s["exit_code"] is None else f" exit={s['exit_code']}"
+        cost = "?" if s["est_cost_usd"] is None else usd(s["est_cost_usd"])
+        print(f"{s['name']}\t{s['state']}{ec}\t{s['type']} {s['market']}\t{s['hours_used']:.2f} h\t{cost}\t{s['s3']}")
+
+
+def cmd_wait(a) -> None:
+    require_creds()
+    t0 = time.time()
+    while True:
+        job = reconcile(load_job(a.name))
+        if job["state"] in ("done", "lost", "cancelled", "failed-to-start"):
+            break
+        if a.timeout and time.time() - t0 > a.timeout:
+            print(json.dumps(summary(job), indent=1))
+            sys.exit(EXIT_TIMEOUT)
+        time.sleep(a.interval)
+    # the machine powers itself off; confirm, so nothing is left billing
+    for _ in range(int(GRACE_S / 15) + 4):
+        inst = instance_info(job["instance_id"])
+        if inst["state"] in ("shutting-down", "terminated", "gone"):
+            break
+        time.sleep(15)
+    job = reconcile(load_job(a.name))
+    s = summary(job)
+    print(json.dumps(s, indent=1) if a.json else
+          f"{s['name']}: {s['state']} exit={s['exit_code']} machine={s['instance_state']} "
+          f"{s['hours_used']:.2f} h est {usd(s['est_cost_usd'] or 0)}; fetch with `rjob fetch {s['name']} DIR`")
+    if s["state"] == "done":
+        sys.exit(EXIT_OK if s["exit_code"] == 0 else EXIT_JOBFAIL)
+    sys.exit(EXIT_LOST)
+
+
+def cmd_fetch(a) -> None:
+    require_creds()
+    job = reconcile(load_job(a.name))
+    if job["state"] != "done":
+        die(f"{a.name} is {job['state']}; nothing to fetch yet" + (" (logs: `rjob logs`)" if job["state"] == "lost" else ""),
+            EXIT_USAGE)
+    dest = pathlib.Path(a.local).expanduser()
+    dest.mkdir(parents=True, exist_ok=True)
+    tgz = dest / "_rjob_outputs.tar.gz"
+    if s3_get(f"{job['prefix']}/outputs.tar.gz", str(tgz)) is None:
+        die("outputs.tar.gz is missing in S3 (the upload failed?)")
+    s3_get(f"{job['prefix']}/job.log", str(dest / "job.log"))
+    s3_get(f"{job['prefix']}/status.json", str(dest / "status.json"))
+    root = dest.resolve()
+    with tarfile.open(tgz) as t:
+        members = []
+        for m in t.getmembers():
+            target = (root / m.name).resolve()
+            if not str(target).startswith(str(root) + os.sep) or m.issym() or m.islnk() or m.isdev():
+                sys.stderr.write(f"rjob: skipping unsafe member {m.name}\n")
+                continue
+            members.append(m)
+        if hasattr(tarfile, "data_filter"):
+            t.extractall(root, members=members, filter="data")
+        else:
+            t.extractall(root, members=members)
+    tgz.unlink()
+    print(f"{a.name}: {len(members)} files -> {dest} (plus job.log, status.json); exit code {job['remote'].get('exit_code')}")
+
+
+def cmd_logs(a) -> None:
+    require_creds()
+    job = reconcile(load_job(a.name))
+    if job.get("instance_state") == "running" and job.get("ip") and job["state"] != "done":
+        subprocess.run(ec2run.ssh_base(job["ip"]) + [f"tail -n {a.tail} ~/rjob/job.log 2>/dev/null; tail -n 5 ~/rjob/runner.log 2>/dev/null"])
+        return
+    raw = s3_get(f"{job['prefix']}/job.log")
+    if raw is None:
+        die(f"no log for {a.name} (state {job['state']})", EXIT_USAGE)
+    print("\n".join(raw.decode(errors="replace").splitlines()[-a.tail:]))
+
+
+def cmd_down(a) -> None:
+    require_creds()
+    job = load_job(a.name)
+    aws("ec2", "terminate-instances", "--instance-ids", job["instance_id"])
+    if job["state"] not in ("done", "lost"):
+        job["state"] = "cancelled"
+        job["cancelled_at"] = time.time()
+        save_job(job)
+    reconcile(job)
+    print(f"{a.name}: {job['instance_id']} terminating")
+
+
+def cmd_spend(a) -> None:
+    open_jobs = [load_job(p.stem) for p in JOBS.glob("*.json")]
+    if any(not j.get("logged_end") for j in open_jobs):
+        require_creds()
+        for j in open_jobs:
+            if not j.get("logged_end"):
+                reconcile(j)
+    rows = ledger_rows()
+    ends = {r["job"]: r for r in rows if r["event"] == "end"}
+    launches = [r for r in rows if r["event"] == "launch"]
+    out, total, running = [], 0.0, 0.0
+    for r in launches:
+        e = ends.get(r["job"])
+        if e:
+            cost = float(e["est_cost_usd"]) if e["est_cost_usd"] else None
+            hours = float(e["hours"])
+            state = e["note"].split(";")[0]
+        else:
+            j = json.loads(job_path(r["job"]).read_text()) if job_path(r["job"]).exists() else {}
+            hours = (time.time() - j.get("launched", time.time())) / 3600
+            price = float(r["price_usd_per_h"]) if r["price_usd_per_h"] else None
+            cost = price * hours if price is not None else None
+            state = "running"
+            running += cost or 0
+        total += cost or 0
+        out.append({"job": r["job"], "launched": r["ts_utc"], "type": r["instance_type"], "market": r["market"],
+                    "price_usd_per_h": r["price_usd_per_h"], "hours": round(hours, 3),
+                    "est_cost_usd": None if cost is None else round(cost, 4), "state": state})
+    res = {"jobs": out, "total_est_usd": round(total, 4), "of_which_running_usd": round(running, 4),
+           "ledger": str(LEDGER)}
+    if a.actual:
+        require_creds()
+        today = dt.date.today()
+        start = today.replace(day=1).isoformat()
+        end = (today + dt.timedelta(days=1)).isoformat()
+        rc, data, err = aws_raw("ce", "get-cost-and-usage", "--time-period", f"Start={start},End={end}",
+                                "--granularity", "MONTHLY", "--metrics", "UnblendedCost",
+                                "--group-by", "Type=DIMENSION,Key=RECORD_TYPE")
+        if rc:
+            res["cost_explorer"] = f"unavailable: {err}"
+        else:
+            groups = data["ResultsByTime"][0]["Groups"] if data.get("ResultsByTime") else []
+            res["cost_explorer"] = {g["Keys"][0]: round(float(g["Metrics"]["UnblendedCost"]["Amount"]), 2) for g in groups}
+            res["cost_explorer_period"] = f"{start} to {today.isoformat()} (whole account; lags about a day)"
+    if a.json:
+        print(json.dumps(res, indent=1))
+        return
+    for o in out:
+        c = "?" if o["est_cost_usd"] is None else usd(o["est_cost_usd"])
+        print(f"{o['launched']}  {o['job']:<24} {o['type']:<14} {o['market']:<9} {o['hours']:>7.2f} h  {c:>9}  {o['state']}")
+    print(f"total (estimate): {usd(total)}" + (f", of which still running {usd(running)}" if running else ""))
+    if "cost_explorer" in res:
+        print(f"Cost Explorer {res.get('cost_explorer_period', '')}: {res['cost_explorer']}")
+
+
+def main() -> None:
+    sys.stdout.reconfigure(line_buffering=True)  # progress shows up when an agent redirects output to a file
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="action", required=True)
+    s.add_parser("init")
+    u = s.add_parser("submit")
+    u.add_argument("--name", required=True)
+    u.add_argument("--type", required=True)
+    u.add_argument("--spot", action="store_true")
+    u.add_argument("--hours", type=float, required=True, help="hard cap: the machine powers off by then")
+    u.add_argument("--dir", required=True, help="local folder pushed to ~/work on the machine")
+    u.add_argument("--cmd", required=True, help="run in ~/work with bash -l")
+    u.add_argument("--outputs", action="append", required=True, help="glob relative to ~/work (repeatable; ** works)")
+    u.add_argument("--exclude", action="append", default=[], help="rsync exclude pattern (repeatable)")
+    u.add_argument("--setup", help="command run before --cmd (e.g. installing packages)")
+    u.add_argument("--disk", type=int, default=40)
+    st = s.add_parser("status")
+    st.add_argument("name", nargs="?")
+    st.add_argument("--json", action="store_true")
+    w = s.add_parser("wait")
+    w.add_argument("name")
+    w.add_argument("--timeout", type=float, default=0, help="seconds; 0 = no limit")
+    w.add_argument("--interval", type=float, default=30)
+    w.add_argument("--json", action="store_true")
+    f = s.add_parser("fetch")
+    f.add_argument("name")
+    f.add_argument("local")
+    lg = s.add_parser("logs")
+    lg.add_argument("name")
+    lg.add_argument("--tail", type=int, default=60)
+    d = s.add_parser("down")
+    d.add_argument("name")
+    sp = s.add_parser("spend")
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--actual", action="store_true", help="also ask Cost Explorer for this month (whole account)")
+    a = p.parse_args()
+    {"init": cmd_init, "submit": cmd_submit, "status": cmd_status, "wait": cmd_wait, "fetch": cmd_fetch,
+     "logs": cmd_logs, "down": cmd_down, "spend": cmd_spend}[a.action](a)
+
+
+if __name__ == "__main__":
+    main()
