@@ -1,0 +1,44 @@
+# research.toml: configuration for the research harness (https://github.com/<you>/research-harness).
+# Every tool and hook finds this file by walking up from the folder it runs in. Paths are relative
+# to [project].root unless they say otherwise. Delete a section to use its defaults.
+
+[project]
+name = "{name}"
+root = "{root}"                 # the research root R, relative to this file
+branches = []                   # the session digest speaks only on these branches (globs); [] = all
+
+[state]                         # the research state, all plain files in git
+queue = "QUEUE.md"              # open problems, one table row each
+attempts = "ATTEMPTS.md"        # append-only log: one entry per approach, failures included
+ledger = "LEDGER.md"            # every claim with its evidence status
+reproduce = "REPRODUCE.md"      # how to rerun every figure
+problems = "problems"           # one folder per problem: problems/q-<ID>/RESULTS.md, REFEREE.md
+
+[rules]                         # hard rules: the guard hook blocks violations before they run
+sealed = []                     # folders no agent may read, list, search or edit, e.g. ["data/holdout"]
+forbidden_env = []              # env variables no command may mention or set, e.g. ["RELEASE_KEY"]
+forbidden_urls = []             # URL fragments no request may contain, e.g. ["/api/admin/reset"]
+private_terms = []              # words that must never go to web search, literature search or remote tools
+no_push = true                  # block git push
+no_merge = true                 # block git merge, git pull, gh pr merge
+safe_stash = true               # block bare git stash / stash pop (the stash stack is shared by worktrees)
+notes = []                      # further rules in words, shown to every session and subagent
+{lean}{papers}
+[search]                        # what semsearch indexes (globs relative to R)
+include = ["**/*.md", "**/*.tex"]
+exclude = []
+
+[literature]
+library = "library"             # litsearch's PDFs and notes files
+
+[compute]
+aws_profile = ""                # set to enable rjob (AWS batch jobs), e.g. "research"
+region = "us-east-1"
+bucket = ""                     # default: research-jobs-<account id>
+
+[loop]                          # research-loop: unattended researcher + referee runs over the queue
+base = ""                       # branch the run worktrees start from; "" = the current branch
+researcher_turns = 250
+referee_turns = 150
+run_hours = 6.0
+max_failures = 3
