@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""wsrep: find-and-replace for LaTeX that tolerates differences in whitespace.
+
+    wsrep FILE --old-file A.txt --new-file B.txt [--count N] [--dry-run]
+    wsrep FILE --old 'text to find' --new 'replacement' [--count N] [--dry-run]
+
+`old` is split on whitespace and matched with \\s+ between its words, so a passage copied from a
+re-wrapped paragraph still matches. The file is written only if the number of matches equals
+--count (default 1); otherwise nothing changes. The replacement is inserted literally:
+backslashes (\\ref, \\\\, \\1) are not interpreted.
+
+Exit codes: 0 replaced (or, with --dry-run, would replace); 1 count mismatch; 2 usage error.
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+
+def pattern(old: str) -> str:
+    parts = re.split(r"\s+", old.strip())
+    if not parts or parts == [""]:
+        raise ValueError("old text is empty")
+    return r"\s+".join(re.escape(p) for p in parts)
+
+
+def count_matches(s: str, old: str) -> int:
+    return len(re.findall(pattern(old), s))
+
+
+def wsrep(s: str, old: str, new: str, count: int = 1) -> str:
+    """Replace old with new, matching any run of whitespace in old flexibly. Asserts exactly `count` matches."""
+    pat = pattern(old)
+    ms = list(re.finditer(pat, s))
+    assert len(ms) == count, (old[:70], len(ms))
+    return re.sub(pat, lambda m: new, s)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="wsrep", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("file")
+    g_old = p.add_mutually_exclusive_group(required=True)
+    g_old.add_argument("--old", help="text to find")
+    g_old.add_argument("--old-file", help="file holding the text to find")
+    g_new = p.add_mutually_exclusive_group(required=True)
+    g_new.add_argument("--new", help="replacement text")
+    g_new.add_argument("--new-file", help="file holding the replacement text")
+    p.add_argument("--count", type=int, default=1, help="required number of matches (default 1)")
+    p.add_argument("--dry-run", action="store_true", help="report the count, write nothing")
+    p.add_argument("--keep-trailing-newline", action="store_true",
+                   help="keep a trailing newline of --new-file (stripped by default)")
+    try:
+        a = p.parse_args(argv)
+    except SystemExit as e:
+        return 2 if e.code else 0
+
+    path = Path(a.file)
+    try:
+        s = path.read_text()
+        old = a.old if a.old is not None else Path(a.old_file).read_text()
+        new = a.new if a.new is not None else Path(a.new_file).read_text()
+    except OSError as e:
+        print(f"wsrep: {e}", file=sys.stderr)
+        return 2
+    if a.new_file and not a.keep_trailing_newline and new.endswith("\n"):
+        new = new[:-1]
+    try:
+        n = count_matches(s, old)
+    except ValueError as e:
+        print(f"wsrep: {e}", file=sys.stderr)
+        return 2
+    if n != a.count:
+        print(f"wsrep: {n} match(es) in {path}, expected {a.count}; file not changed")
+        return 1
+    if a.dry_run:
+        print(f"wsrep: {n} match(es) in {path} (dry run, not written)")
+        return 0
+    path.write_text(wsrep(s, old, new, count=a.count))
+    print(f"wsrep: {n} match(es) replaced in {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

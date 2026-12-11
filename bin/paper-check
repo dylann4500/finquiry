@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""paper-check: build a LaTeX paper out of tree and report what is wrong with it.
+
+    paper-check DIR [--pages a-b] [--out OUTDIR] [--install] [--brief] [--strict] [--json]
+
+Builds DIR/main.tex with `tectonic -X compile --keep-logs --keep-intermediates` into OUTDIR
+(default $TMPDIR/paper-check/<name>-<hash>), so nothing in DIR changes unless --install is given,
+which copies the new PDF to DIR/main.pdf. Then it reports:
+
+  * overfull boxes (source file when the log shows it, size in pt),
+  * undefined references and citations, multiply defined labels,
+  * \\cite keys with no \\bibitem (or .bib entry), and \\bibitem keys never cited
+    (following \\input and \\include from main.tex),
+
+writes the PDF's plain text to OUTDIR/main.txt and renders --pages to OUTDIR/pages/p-NN.png
+(poppler's pdftotext/pdftoppm, or PDFKit through pdfkit_helper.swift if poppler is missing).
+
+Exit codes: 0 clean; 1 build failed, undefined references or citations, or cited keys missing
+from the bibliography (with --strict also: overfull boxes over 1pt, uncited bibliography
+entries, multiply defined labels); 2 usage error.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SWIFT_HELPER = HERE.parent / "lib" / "pdfkit_helper.swift"
+OVERFULL_STRICT_PT = 1.0
+BRIEF_LINES = 20
+
+
+# --------------------------------------------------------------------------- sources
+
+def strip_comments(tex: str) -> str:
+    """Drop TeX comments: an unescaped % to the end of the line."""
+    out = []
+    for line in tex.splitlines():
+        i = 0
+        cut = len(line)
+        while i < len(line):
+            c = line[i]
+            if c == "\\":
+                i += 2
+                continue
+            if c == "%":
+                cut = i
+                break
+            i += 1
+        out.append(line[:cut])
+    return "\n".join(out)
+
+
+INPUT_RE = re.compile(r"\\(?:input|include|subfile)\s*\{([^}]+)\}")
+CITE_RE = re.compile(
+    r"\\(?:no)?cite[a-zA-Z]*\*?\s*(?:\[[^\]]*\]\s*){0,2}\{([^}]*)\}")
+BIBITEM_RE = re.compile(r"\\bibitem\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}")
+BIBLIOGRAPHY_RE = re.compile(r"\\(?:bibliography|addbibresource)\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}")
+BIBENTRY_RE = re.compile(r"@\s*([a-zA-Z]+)\s*[{(]\s*([^,\s]+)\s*,")
+
+
+def resolve_input(base: Path, name: str) -> Path | None:
+    name = name.strip()
+    for cand in (base / name, base / f"{name}.tex"):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def collect_sources(main: Path) -> list[Path]:
+    """main.tex and every file it \\input/\\include-s, recursively, in reading order."""
+    seen: list[Path] = []
+
+    def visit(p: Path) -> None:
+        rp = p.resolve()
+        if rp in seen:
+            return
+        seen.append(rp)
+        try:
+            text = strip_comments(p.read_text(errors="replace"))
+        except OSError:
+            return
+        for m in INPUT_RE.finditer(text):
+            q = resolve_input(main.parent, m.group(1))
+            if q is not None:
+                visit(q)
+
+    visit(main)
+    return seen
+
+
+def bib_analysis(main: Path) -> dict:
+    sources = collect_sources(main)
+    cited: dict[str, list[str]] = {}
+    items: dict[str, str] = {}
+    nocite_all = False
+    bibfiles: list[Path] = []
+    for src in sources:
+        text = strip_comments(src.read_text(errors="replace"))
+        rel = src.name
+        for m in CITE_RE.finditer(text):
+            line = text.count("\n", 0, m.start()) + 1
+            for key in m.group(1).split(","):
+                key = key.strip()
+                if not key:
+                    continue
+                if key == "*":
+                    nocite_all = True
+                    continue
+                cited.setdefault(key, []).append(f"{rel}:{line}")
+        for m in BIBITEM_RE.finditer(text):
+            line = text.count("\n", 0, m.start()) + 1
+            items.setdefault(m.group(1).strip(), f"{rel}:{line}")
+        for m in BIBLIOGRAPHY_RE.finditer(text):
+            for name in m.group(1).split(","):
+                name = name.strip()
+                for cand in (main.parent / name, main.parent / f"{name}.bib"):
+                    if cand.is_file():
+                        bibfiles.append(cand)
+                        break
+    for bf in bibfiles:
+        text = bf.read_text(errors="replace")
+        for m in BIBENTRY_RE.finditer(text):
+            if m.group(1).lower() in ("comment", "string", "preamble"):
+                continue
+            line = text.count("\n", 0, m.start()) + 1
+            items.setdefault(m.group(2).strip(), f"{bf.name}:{line}")
+    missing = {k: v for k, v in cited.items() if k not in items}
+    uncited = {} if nocite_all else {k: v for k, v in items.items() if k not in cited}
+    return {
+        "sources": [str(s) for s in sources],
+        "cited": sorted(cited),
+        "bibitems": sorted(items),
+        "missing_bibitems": [{"key": k, "cited_at": v} for k, v in sorted(missing.items())],
+        "uncited_bibitems": [{"key": k, "defined_at": v} for k, v in sorted(uncited.items())],
+    }
+
+
+# --------------------------------------------------------------------------- log
+
+def unwrap_log(log: str) -> str:
+    """TeX wraps log lines at 79 characters; join wrapped lines back together."""
+    out: list[str] = []
+    buf = ""
+    for line in log.split("\n"):
+        buf += line
+        if len(line) != 79:
+            out.append(buf)
+            buf = ""
+    if buf:
+        out.append(buf)
+    return "\n".join(out)
+
+
+BOX_RE = re.compile(
+    r"^(Overfull|Underfull) \\([hv])box \(([^)]*)\) "
+    r"(?:in paragraph at lines (\d+)--(\d+)|in alignment at lines (\d+)--(\d+)"
+    r"|detected at line (\d+)|has occurred while \\output is active)", re.M)
+REF_RE = re.compile(r"LaTeX Warning: Reference `([^']*)' on page (\S+) undefined on input line (\d+)")
+CIT_RE = re.compile(r"LaTeX Warning: Citation `([^']*)' on page (\S+) undefined on input line (\d+)")
+MULTI_RE = re.compile(r"LaTeX Warning: Label `([^']*)' multiply defined")
+MISSING_CHAR_RE = re.compile(r"Missing character: There is no (.+?) in font ([^!]+)!")
+FILE_TOKEN_RE = re.compile(r"\(([^\s()\[\]{}\"']+)")
+
+
+def track_files(log: str, project_stems: dict[str, str]) -> list[str | None]:
+    """For each line of the (unwrapped) log, the innermost open project .tex file.
+
+    TeX writes "(name" when it opens a file and ")" when it closes it. Tectonic logs \\input
+    files by stem ("(s1_intro"). This is a heuristic: unbalanced parentheses in box contents
+    can confuse it, so the lines that print box contents are skipped.
+    """
+    stack: list[str | None] = []
+    per_line: list[str | None] = []
+    skip_box_body = False
+    for line in log.split("\n"):
+        current = next((f for f in reversed(stack) if f), None)
+        per_line.append(current)
+        if BOX_RE.match(line):
+            skip_box_body = True
+            continue
+        if skip_box_body:
+            if line.strip() in ("", "[]") or line.startswith(" []"):
+                skip_box_body = False
+            continue
+        i = 0
+        while i < len(line):
+            c = line[i]
+            if c == "(":
+                m = FILE_TOKEN_RE.match(line, i)
+                tok = m.group(1) if m else ""
+                name = Path(tok).name
+                stem = name[:-4] if name.endswith(".tex") else name
+                stack.append(project_stems.get(stem))
+                i += 1 + len(tok)
+                continue
+            if c == ")" and stack:
+                stack.pop()
+            i += 1
+    return per_line
+
+
+def parse_log(log_text: str, sources: list[str], main_name: str) -> dict:
+    log = unwrap_log(log_text)
+    stems = {Path(s).stem: Path(s).name for s in sources}
+    files = track_files(log, stems)
+    lines = log.split("\n")
+    line_starts = [0]
+    for ln in lines:
+        line_starts.append(line_starts[-1] + len(ln) + 1)
+
+    def line_of(pos: int) -> int:
+        lo, hi = 0, len(line_starts) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if line_starts[mid] <= pos:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    boxes = []
+    for m in BOX_RE.finditer(log):
+        kind, hv, detail = m.group(1), m.group(2), m.group(3)
+        size = None
+        sm = re.match(r"([\d.]+)pt too (?:wide|high)", detail)
+        if sm:
+            size = float(sm.group(1))
+        lines_ = (m.group(4) and f"{m.group(4)}--{m.group(5)}") or (m.group(6) and f"{m.group(6)}--{m.group(7)}") \
+            or m.group(8) or "output routine"
+        src = files[line_of(m.start())] or main_name
+        # the box's content is printed on the following lines; keep a short excerpt
+        nxt = log[m.end():].split("\n")[1:3]
+        excerpt = " ".join(x.strip() for x in nxt if x.strip() and x.strip() != "[]")[:120]
+        boxes.append({"kind": kind, "box": f"\\{hv}box", "detail": detail, "pt": size,
+                      "file": src, "lines": lines_, "excerpt": excerpt})
+
+    def located(regex):
+        out = []
+        for m in regex.finditer(log):
+            out.append({"key": m.group(1), "page": m.group(2), "line": int(m.group(3)),
+                        "file": files[line_of(m.start())] or main_name})
+        return out
+
+    missing_chars: dict[str, int] = {}
+    for m in MISSING_CHAR_RE.finditer(log):
+        k = f"{m.group(1)} in {m.group(2).strip()}"
+        missing_chars[k] = missing_chars.get(k, 0) + 1
+    return {
+        "overfull": [b for b in boxes if b["kind"] == "Overfull"],
+        "underfull_count": sum(1 for b in boxes if b["kind"] == "Underfull"),
+        "undefined_refs": located(REF_RE),
+        "undefined_cites": located(CIT_RE),
+        "multiply_defined": sorted(set(MULTI_RE.findall(log))),
+        "missing_characters": missing_chars,
+        "rerun_needed": "Rerun to get cross-references right" in log
+                        or "Label(s) may have changed" in log,
+    }
+
+
+# --------------------------------------------------------------------------- pdf tools
+
+def have_poppler() -> bool:
+    if os.environ.get("PAPER_CHECK_NO_POPPLER"):
+        return False
+    return all(shutil.which(t) for t in ("pdftotext", "pdftoppm", "pdfinfo"))
+
+
+def swift(*args: str, timeout: int = 300) -> subprocess.CompletedProcess:
+    return subprocess.run(["swift", str(SWIFT_HELPER), *args], capture_output=True, text=True, timeout=timeout)
+
+
+def page_count(pdf: Path) -> int | None:
+    if have_poppler():
+        r = subprocess.run(["pdfinfo", str(pdf)], capture_output=True, text=True)
+        m = re.search(r"^Pages:\s+(\d+)", r.stdout, re.M)
+        return int(m.group(1)) if m else None
+    r = swift("pages", str(pdf))
+    return int(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip().isdigit() else None
+
+
+def pdf_text(pdf: Path, out: Path) -> str:
+    if have_poppler():
+        r = subprocess.run(["pdftotext", "-layout", str(pdf), str(out)], capture_output=True, text=True)
+        tool = "pdftotext -layout"
+    else:
+        r = swift("text", str(pdf), str(out))
+        tool = "PDFKit"
+    if r.returncode != 0:
+        raise RuntimeError(f"{tool} failed: {r.stderr.strip()}")
+    return tool
+
+
+def render_pages(pdf: Path, outdir: Path, first: int, last: int) -> tuple[list[Path], str]:
+    outdir.mkdir(parents=True, exist_ok=True)
+    for old in outdir.glob("p-*.png"):
+        old.unlink()
+    if have_poppler():
+        r = subprocess.run(["pdftoppm", "-png", "-r", "110", "-f", str(first), "-l", str(last), str(pdf),
+                            str(outdir / "p")], capture_output=True, text=True)
+        tool = "pdftoppm"
+    else:
+        r = swift("render", str(pdf), str(outdir), str(first), str(last), "1.6")
+        tool = "PDFKit"
+    if r.returncode != 0:
+        raise RuntimeError(f"{tool} failed: {r.stderr.strip()}")
+    return sorted(outdir.glob("p-*.png")), tool
+
+
+def parse_pages(spec: str) -> tuple[int, int]:
+    m = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?", spec)
+    if not m:
+        raise ValueError(f"--pages wants N or A-B, got {spec!r}")
+    a = int(m.group(1))
+    b = int(m.group(2) or a)
+    if a < 1 or b < a:
+        raise ValueError(f"bad page range {spec!r}")
+    return a, b
+
+
+# --------------------------------------------------------------------------- main
+
+def default_out(d: Path) -> Path:
+    h = hashlib.sha1(str(d).encode()).hexdigest()[:8]
+    return Path(tempfile.gettempdir()) / "paper-check" / f"{d.name}-{h}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="paper-check", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("dir", help="paper folder holding main.tex")
+    p.add_argument("--main", default="main.tex", help="root file inside DIR (default main.tex)")
+    p.add_argument("--pages", help="render these pages to PNG: N or A-B (1-based)")
+    p.add_argument("--out", help="output folder (default $TMPDIR/paper-check/<name>-<hash>)")
+    p.add_argument("--install", action="store_true", help="copy the built PDF to DIR/<main>.pdf")
+    p.add_argument("--brief", action="store_true", help=f"print at most {BRIEF_LINES} lines")
+    p.add_argument("--strict", action="store_true",
+                   help="also fail on overfull boxes > 1pt, uncited entries, multiply defined labels")
+    p.add_argument("--json", action="store_true", help="print the full report as JSON")
+    p.add_argument("--timeout", type=int, default=600, help="build timeout in seconds (default 600)")
+    try:
+        a = p.parse_args(argv)
+    except SystemExit as e:
+        return 2 if e.code else 0
+
+    d = Path(a.dir).expanduser().resolve()
+    main_tex = d / a.main
+    if not main_tex.is_file():
+        print(f"paper-check: no {a.main} in {d}", file=sys.stderr)
+        return 2
+    pages = None
+    if a.pages:
+        try:
+            pages = parse_pages(a.pages)
+        except ValueError as e:
+            print(f"paper-check: {e}", file=sys.stderr)
+            return 2
+    if not shutil.which("tectonic"):
+        print("paper-check: tectonic not found (brew install tectonic)", file=sys.stderr)
+        return 2
+
+    out = Path(a.out).expanduser().resolve() if a.out else default_out(d)
+    if out == d or d in out.parents:
+        print("paper-check: --out must be outside the paper folder", file=sys.stderr)
+        return 2
+    build = out / "build"
+    build.mkdir(parents=True, exist_ok=True)
+    stem = main_tex.stem
+    for f in build.glob(f"{stem}.*"):
+        f.unlink()
+
+    t0 = time.time()
+    try:
+        r = subprocess.run(["tectonic", "-X", "compile", a.main, "--keep-logs", "--keep-intermediates",
+                            "--outdir", str(build)], cwd=d, capture_output=True, text=True, timeout=a.timeout)
+        build_out, rc = r.stdout + r.stderr, r.returncode
+    except subprocess.TimeoutExpired as e:
+        build_out, rc = (e.stdout or "") if isinstance(e.stdout, str) else "", -1
+        build_out += f"\npaper-check: tectonic timed out after {a.timeout} s"
+    build_s = time.time() - t0
+    (out / "tectonic.txt").write_text(build_out)
+
+    pdf = build / f"{stem}.pdf"
+    log_path = build / f"{stem}.log"
+    report: dict = {"dir": str(d), "out": str(out), "build_seconds": round(build_s, 2),
+                    "build_ok": rc == 0 and pdf.is_file(), "pdf": str(pdf) if pdf.is_file() else None}
+    if not report["build_ok"]:
+        errs = [ln for ln in build_out.splitlines() if ln.startswith("error") or ln.startswith("!")]
+        report["build_errors"] = errs[:30] or build_out.splitlines()[-30:]
+
+    bib = bib_analysis(main_tex)
+    report["bibliography"] = {k: bib[k] for k in ("missing_bibitems", "uncited_bibitems")}
+    report["bibliography"]["n_cited"] = len(bib["cited"])
+    report["bibliography"]["n_bibitems"] = len(bib["bibitems"])
+    report["sources"] = [str(Path(s).relative_to(d)) if Path(s).is_relative_to(d) else s for s in bib["sources"]]
+    if log_path.is_file():
+        report.update(parse_log(log_path.read_text(errors="replace"), bib["sources"], main_tex.name))
+        report["log"] = str(log_path)
+    else:
+        report.update({"overfull": [], "underfull_count": 0, "undefined_refs": [], "undefined_cites": [],
+                       "multiply_defined": [], "missing_characters": {}, "rerun_needed": False})
+
+    if report["build_ok"]:
+        try:
+            report["n_pages"] = page_count(pdf)
+            txt = out / f"{stem}.txt"
+            report["text_tool"] = pdf_text(pdf, txt)
+            report["text"] = str(txt)
+        except (RuntimeError, subprocess.TimeoutExpired) as e:
+            report["text_error"] = str(e)
+        if pages:
+            first, last = pages
+            n = report.get("n_pages") or last
+            if first > n:
+                report["pages_error"] = f"page {first} is past the end ({n} pages)"
+            else:
+                try:
+                    pngs, tool = render_pages(pdf, out / "pages", first, min(last, n))
+                    report["page_images"] = [str(x) for x in pngs]
+                    report["render_tool"] = tool
+                except (RuntimeError, subprocess.TimeoutExpired) as e:
+                    report["pages_error"] = str(e)
+        if a.install:
+            shutil.copyfile(pdf, d / f"{stem}.pdf")
+            report["installed"] = str(d / f"{stem}.pdf")
+
+    big = [b for b in report["overfull"] if b["pt"] is not None and b["pt"] > OVERFULL_STRICT_PT]
+    fail_reasons = []
+    if not report["build_ok"]:
+        fail_reasons.append("build failed")
+    if report["undefined_refs"]:
+        fail_reasons.append(f"{len(report['undefined_refs'])} undefined reference(s)")
+    if report["undefined_cites"]:
+        fail_reasons.append(f"{len(report['undefined_cites'])} undefined citation(s)")
+    if report["bibliography"]["missing_bibitems"]:
+        fail_reasons.append(f"{len(report['bibliography']['missing_bibitems'])} cited key(s) not in bibliography")
+    if a.strict:
+        if big:
+            fail_reasons.append(f"{len(big)} overfull box(es) > {OVERFULL_STRICT_PT}pt")
+        if report["bibliography"]["uncited_bibitems"]:
+            fail_reasons.append(f"{len(report['bibliography']['uncited_bibitems'])} uncited bibliography entr(y/ies)")
+        if report["multiply_defined"]:
+            fail_reasons.append(f"{len(report['multiply_defined'])} multiply defined label(s)")
+    report["failures"] = fail_reasons
+    report["ok"] = not fail_reasons
+    (out / "report.json").write_text(json.dumps(report, indent=2))
+
+    if a.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print_report(report, brief=a.brief, strict=a.strict)
+    return 0 if report["ok"] else 1
+
+
+def print_report(r: dict, brief: bool, strict: bool) -> None:
+    lines: list[str] = []
+    name = Path(r["dir"]).name
+    status = "OK" if r["ok"] else "FAIL: " + "; ".join(r["failures"])
+    pages = f", {r['n_pages']} pages" if r.get("n_pages") else ""
+    lines.append(f"paper-check {name}: {status} (build {r['build_seconds']} s{pages})")
+    if not r["build_ok"]:
+        lines += ["  " + e for e in r.get("build_errors", [])[: 8 if brief else 30]]
+    big = [b for b in r["overfull"] if b["pt"] is not None and b["pt"] > OVERFULL_STRICT_PT]
+    lines.append(f"  overfull boxes: {len(r['overfull'])} ({len(big)} over {OVERFULL_STRICT_PT}pt); "
+                 f"underfull: {r['underfull_count']}")
+    show = sorted(r["overfull"], key=lambda b: -(b["pt"] or 0))
+    for b in show[: 4 if brief else 50]:
+        size = f"{b['pt']:.2f}pt" if b["pt"] is not None else b["detail"]
+        ex = "" if brief else f"  {b['excerpt']}"
+        lines.append(f"    {b['box']} {size} {b['file']} lines {b['lines']}{ex}")
+    for label, key in (("undefined references", "undefined_refs"), ("undefined citations", "undefined_cites")):
+        items = r[key]
+        if items:
+            lines.append(f"  {label}: {len(items)}")
+            for it in items[: 3 if brief else 50]:
+                lines.append(f"    {it['key']} ({it['file']} line {it['line']}, page {it['page']})")
+    bib = r["bibliography"]
+    lines.append(f"  bibliography: {bib['n_cited']} keys cited, {bib['n_bibitems']} entries; "
+                 f"{len(bib['missing_bibitems'])} missing, {len(bib['uncited_bibitems'])} uncited")
+    for it in bib["missing_bibitems"][: 3 if brief else 50]:
+        lines.append(f"    missing: {it['key']} (cited at {', '.join(it['cited_at'][:3])})")
+    for it in bib["uncited_bibitems"][: 3 if brief else 50]:
+        lines.append(f"    uncited: {it['key']} ({it['defined_at']})")
+    if r["multiply_defined"]:
+        lines.append(f"  multiply defined labels: {', '.join(r['multiply_defined'][:10])}")
+    if r["missing_characters"] and not brief:
+        lines.append(f"  missing characters: {r['missing_characters']}")
+    if r.get("rerun_needed"):
+        lines.append("  note: the log asks for a rerun (cross-references may be stale)")
+    if r.get("text"):
+        lines.append(f"  text: {r['text']}")
+    for k in ("text_error", "pages_error"):
+        if r.get(k):
+            lines.append(f"  {k.replace('_', ' ')}: {r[k]}")
+    if r.get("page_images"):
+        imgs = r["page_images"]
+        if brief and len(imgs) > 3:
+            lines.append(f"  pages: {imgs[0]} ... {imgs[-1]} ({len(imgs)} images)")
+        else:
+            lines += [f"  page: {x}" for x in imgs]
+    if r.get("installed"):
+        lines.append(f"  installed: {r['installed']}")
+    lines.append(f"  pdf: {r['pdf']}" if r.get("pdf") else f"  build output: {r['out']}/tectonic.txt")
+    if not brief:
+        lines.append(f"  log: {r.get('log', '-')}; report: {r['out']}/report.json")
+    if brief and len(lines) > BRIEF_LINES:
+        lines = lines[: BRIEF_LINES - 1] + [f"  ... (full report: {r['out']}/report.json)"]
+    print("\n".join(lines))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
