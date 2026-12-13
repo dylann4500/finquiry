@@ -89,6 +89,16 @@ class ShimTest(unittest.TestCase):
         self.assertEqual(self.shim("status", "fake").returncode, 1)
 
 
+def _toolchain() -> str:
+    """$LEAN_TOOLCHAIN_FOR_TESTS, else the toolchain of the `lean` on PATH (elan's default)."""
+    if os.environ.get("LEAN_TOOLCHAIN_FOR_TESTS"):
+        return os.environ["LEAN_TOOLCHAIN_FOR_TESTS"]
+    import re
+    out = subprocess.run(["lean", "--version"], capture_output=True, text=True).stdout
+    m = re.search(r"version (\d+\.\d+\.\d+(?:-rc\d+)?)", out)
+    return f"leanprover/lean4:v{m.group(1)}" if m else "leanprover/lean4:stable"
+
+
 @unittest.skipUnless(os.environ.get("LEAN_LSP_REAL"), "set LEAN_LSP_REAL=1 for a real lean-lsp goal query (~1 min)")
 class LeanLspTest(unittest.TestCase):
     """A goal query through bin/lean-lsp on a throwaway lake project (core Lean only)."""
@@ -100,8 +110,8 @@ class LeanLspTest(unittest.TestCase):
         (proj / "Demo").mkdir(parents=True)
         (d / "research.toml").write_text('[lean]\nproject = "Demo"\n')
         (proj / "lakefile.toml").write_text('name = "Demo"\ndefaultTargets = ["Demo"]\n\n[[lean_lib]]\nname = "Demo"\n')
-        if os.environ.get("LEAN_TOOLCHAIN_FOR_TESTS"):
-            (proj / "lean-toolchain").write_text(os.environ["LEAN_TOOLCHAIN_FOR_TESTS"] + "\n")
+        # lean-lsp-mcp only accepts a file inside a project with a lean-toolchain, as `lake new` writes
+        (proj / "lean-toolchain").write_text(_toolchain() + "\n")
         f = proj / "Demo" / "Goal.lean"
         f.write_text("theorem g (a b : Nat) (h : a ≤ b) : a < b + 1 := by\n  omega\n")
         (proj / "Demo.lean").write_text("import Demo.Goal\n")
