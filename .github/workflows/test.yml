@@ -14,14 +14,18 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python: ["3.9", "3.13"]     # 3.9: the oldest system Python the hooks must run on
+        python: ["3.9", "3.13"]     # 3.9: the oldest system Python the hooks must run on (macOS's /usr/bin/python3)
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
       - uses: astral-sh/setup-uv@v6
+      # uv's own Python builds: setup-python has no 3.9 for current runner images.
+      # A venv on the PATH, not UV_PYTHON, so tools run with `uv run --script` still pick their own Python.
+      - name: Python ${{ matrix.python }}
+        run: |
+          uv venv --python ${{ matrix.python }} "$RUNNER_TEMP/py"
+          echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
+      - run: python --version
       - name: git identity for tests that commit
         run: |
           git config --global user.name ci
@@ -35,10 +39,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
       - uses: astral-sh/setup-uv@v6
+      - name: Python 3.13
+        run: |
+          uv venv --python 3.13 "$RUNNER_TEMP/py"
+          echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
       - name: Lean (elan), tectonic and poppler
         run: |
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain stable
