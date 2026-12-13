@@ -60,8 +60,8 @@ def main() -> int:
     if claude:
         rc, out = run([claude, "plugin", "list"], timeout=60)
         report("research@" in out, "the research plugin is installed",
-               "in Claude Code: /plugin marketplace add <path or repo of research-harness>, then "
-               "/plugin install research@research-harness", needed=False)
+               "in Claude Code: /plugin marketplace add <path or repo of finquiry>, then "
+               "/plugin install research@finquiry", needed=False)
     uv = shutil.which("uv")
     report(bool(uv), "uv (runs semsearch and its dependencies)",
            install_hint("uv", "curl -LsSf https://astral.sh/uv/install.sh | sh"))

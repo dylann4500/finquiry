@@ -1,11 +1,15 @@
 {
-  "name": "research-harness",
-  "owner": {"name": "research-harness contributors"},
+  "name": "finquiry",
+  "owner": {
+    "name": "dylann29",
+    "url": "https://github.com/dylann4500"
+  },
+  "description": "Finquiry, a research harness for Claude Code: long-horizon research with checked claims.",
   "plugins": [
     {
       "name": "research",
       "source": "./",
-      "description": "Long-horizon research harness for Claude Code: queue, attempts log, evidence ledger, referee agents, Lean and LaTeX checks, local semantic search."
+      "description": "Finquiry, a research harness for Claude Code: queue, attempts log, evidence ledger, referee agents, Lean and LaTeX checks, local semantic search."
     }
   ]
 }
