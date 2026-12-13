@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="562" viewBox="0 0 1000 562" role="img" aria-label="The research digest printed at the start of a Claude Code session">
+  <title>The research digest printed at the start of a Claude Code session</title>
+  <rect width="1000" height="562" rx="12" fill="#0b1117"/>
+  <rect x="0.5" y="0.5" width="999" height="561" rx="11.5" fill="none" stroke="#2a3441"/>
+  <path d="M0 12 a12 12 0 0 1 12 -12 h976 a12 12 0 0 1 12 12 v26 h-1000 z" fill="#161f2a"/>
+  <circle cx="22" cy="19" r="6" fill="#ff5f57"/><circle cx="42" cy="19" r="6" fill="#febc2e"/><circle cx="62" cy="19" r="6" fill="#28c840"/>
+  <text x="500.0" y="24" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#8b9bb4">~/sum-free — claude — session start</text>
+  <g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5">
+    <text x="28" y="74" xml:space="preserve" fill="#bdf2fb" font-weight="700">## Research context (session digest: startup; branch main)</text>
+    <text x="28" y="95" xml:space="preserve" fill="#f0c674">Hard rules (the research guard hook blocks some violations; repeat them in every brief):</text>
+    <text x="28" y="116" xml:space="preserve" fill="#e6edf3">- Git: never push; never merge or pull; never use bare `git stash` or `git stash pop`.</text>
+    <text x="28" y="137" xml:space="preserve" fill="#e6edf3">- This is a teaching example: keep runs small (n &lt;= 40 for brute force).</text>
+    <text x="28" y="158" xml:space="preserve" fill="#e6edf3">- Honesty: never invent a number, citation, theorem number or result; every figure comes with the</text>
+    <text x="28" y="179" xml:space="preserve" fill="#e6edf3">  script, command and output behind it. A computation is evidence within its scope, not a proof.</text>
+    <text x="28" y="200" xml:space="preserve" fill="#f0c674">Where things are:</text>
+    <text x="28" y="221" xml:space="preserve" fill="#e6edf3">R = ~/sum-free (project: sum-free sets (example))</text>
+    <text x="28" y="242" xml:space="preserve" fill="#e6edf3">  problems: R/QUEUE.md   attempts (append-only, one entry per approach, failures included):</text>
+    <text x="28" y="263" xml:space="preserve" fill="#e6edf3">    R/ATTEMPTS.md</text>
+    <text x="28" y="284" xml:space="preserve" fill="#e6edf3">  claims and their evidence: R/LEDGER.md   reproduction: R/REPRODUCE.md   per-problem folders:</text>
+    <text x="28" y="305" xml:space="preserve" fill="#e6edf3">    R/problems/q-&lt;ID&gt;/</text>
+    <text x="28" y="326" xml:space="preserve" fill="#e6edf3">  literature library: R/library/</text>
+    <text x="28" y="347" xml:space="preserve" fill="#f0c674">Open problems (R/QUEUE.md, top):</text>
+    <text x="28" y="368" xml:space="preserve" fill="#e6edf3">  P1 (open) For each n &gt;= 1, find the largest size of a sum-free subset of {1, ..., n} (no x, y, ...</text>
+    <text x="28" y="389" xml:space="preserve" fill="#e6edf3">  P2 (open) Count the sum-free subsets of {1, ..., n} exactly for n &lt;= 30, and compare the counts...</text>
+    <text x="28" y="410" xml:space="preserve" fill="#f0c674">Last commits:</text>
+    <text x="28" y="431" xml:space="preserve" fill="#e6edf3">  8bdae74 Start from the sum-free example</text>
+    <text x="28" y="452" xml:space="preserve" fill="#f0c674">Tools in ~/finquiry/bin: semsearch (local meaning-based search of all research text; also MCP tool</text>
+    <text x="28" y="473" xml:space="preserve" fill="#e6edf3">  semsearch); litsearch (arXiv/OpenAlex/Semantic Scholar; generic terms only); research-loop (unattended</text>
+    <text x="28" y="494" xml:space="preserve" fill="#e6edf3">  researcher + referee runs over the queue). Agents: research:researcher, research:referee,</text>
+    <text x="28" y="515" xml:space="preserve" fill="#e6edf3">  research:lean-prover, research:lit-scout.</text>
+  </g>
+</svg>
