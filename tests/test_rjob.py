@@ -43,7 +43,18 @@ def load():
 
 
 rjob = load()
-BASH = shutil.which("bash", path="/opt/homebrew/bin:/usr/local/bin")  # bash >= 4 (globstar, assoc arrays), as on the machines
+def _bash4():
+    """A bash >= 4 (globstar, assoc arrays), as on the machines; macOS /bin/bash is 3.2, Linux's is fine."""
+    for path in ("/opt/homebrew/bin:/usr/local/bin", None):
+        b = shutil.which("bash", path=path)
+        if b:
+            r = subprocess.run([b, "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True, text=True)
+            if r.stdout.strip().isdigit() and int(r.stdout) >= 4:
+                return b
+    return None
+
+
+BASH = _bash4()
 
 
 class PutStore(http.server.BaseHTTPRequestHandler):
@@ -81,8 +92,9 @@ class PresignTest(unittest.TestCase):
             "    print(c.generate_presigned_url('put_object', Params={'Bucket': 'research-jobs-123456789012', "
             "'Key': 'jobs/t1-20261206T123456Z/out put+x.tar.gz'}, ExpiresIn=9000))\n")
         for tok in ("", "FwoGZXIvYXdzEXAMPLE/TOKEN+with=chars"):
+            env = {k: v for k, v in os.environ.items() if not k.startswith("AWS_")}  # no profile on CI machines
             r = subprocess.run(["uv", "run", "-q", "--with", "boto3", "python", ref, tok], capture_output=True,
-                               text=True, timeout=300)
+                               text=True, timeout=300, env=env)
             self.assertEqual(r.returncode, 0, r.stderr)
             want = r.stdout.strip().splitlines()[-1]
             creds = {"AccessKeyId": "AKIDEXAMPLE", "SecretAccessKey": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"}
@@ -120,6 +132,7 @@ class RunnerTest(unittest.TestCase):
         env = dict(os.environ, HOME=str(home), PATH=f"{fakebin}:{os.environ['PATH']}", COPYFILE_DISABLE="1")
         r = subprocess.run([BASH, str(j / "run.sh")], env=env, capture_output=True, text=True, timeout=120)
         srv.shutdown()
+        srv.server_close()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((home / "shutdown-called").read_text().strip(), "shutdown -h now")
         st = [json.loads(b) for b in PutStore.store["/status"]]
@@ -176,6 +189,23 @@ class ReconcileTest(unittest.TestCase):
         rjob.reconcile(j)
         self.assertEqual(len(rjob.ledger_rows()), 1, "end row written once")
         self.assertEqual(self.terminated, [])
+
+    def test_settled_jobs_make_no_aws_calls(self):
+        # `rjob status` reconciles every job on record; a settled one must not cost an S3 and an EC2 call each
+        end = time.time() - 60
+        self.remote = {"state": "done", "exit_code": 0, "start": self.iso(end - 100), "end": self.iso(end)}
+        self.inst = {"state": "terminated"}
+        j = rjob.reconcile(self.job(name="old"))
+        self.assertEqual((j["state"], j["instance_state"], j["logged_end"]), ("done", "terminated", True))
+        calls = []
+        rjob.instance_info = lambda iid: calls.append("ec2") or dict(self.inst)
+        rjob.remote_status = lambda job: calls.append("s3") or self.remote
+        self.assertEqual(rjob.reconcile(rjob.load_job("old"))["state"], "done")
+        self.assertEqual(calls, [])
+        # a finished job whose machine is still up is not settled: it is checked (and powered off) as before
+        j = rjob.reconcile(self.job(name="up", instance_id="i-up", state="done", logged_end=True,
+                                    instance_state="running"))
+        self.assertEqual(calls, ["s3", "ec2"])
 
     def test_two_waiters_log_one_end_row(self):
         # two rjob processes reconcile the same finished job, each holding a stale copy (seen live on 2026-12-06)

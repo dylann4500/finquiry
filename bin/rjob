@@ -572,8 +572,14 @@ def remote_status(job: dict) -> dict | None:
         return None
 
 
+FINAL_STATES = ("done", "lost", "cancelled", "failed-to-start")
+
+
 def reconcile(job: dict) -> dict:
     """Work out a job's state, enforce power-off, and write its end row to the ledger once."""
+    if (job.get("state") in FINAL_STATES and job.get("logged_end")
+            and job.get("instance_state") in ("terminated", "gone")):
+        return job   # settled: nothing on S3 or EC2 can change, so `status` stays fast with many old jobs
     st = remote_status(job)
     inst = instance_info(job["instance_id"])
     alive = inst["state"] in ("pending", "running", "stopping", "stopped")
@@ -603,7 +609,7 @@ def reconcile(job: dict) -> dict:
     job["instance_state"] = inst["state"]
     if st:
         job["remote"] = st
-    if state in ("done", "lost", "cancelled", "failed-to-start") and not job.get("logged_end"):
+    if state in FINAL_STATES and not job.get("logged_end"):
         with job_lock(job["name"]):
             on_disk = json.loads(job_path(job["name"]).read_text()) if job_path(job["name"]).exists() else {}
             if on_disk.get("logged_end"):   # another rjob process logged it first
