@@ -19,7 +19,7 @@ and not matching [search].exclude, skipping hidden folders, caches and build fol
 research.toml it indexes the folder given by --root (or the working directory). Files are cut at
 headings, theorem and proof environments and paragraphs into chunks of about 1200 characters, each
 kept with its path and line range; the heading path is embedded with the chunk. A query is scored by
-alpha * cosine similarity (BAAI/bge-base-en-v1.5 through sentence-transformers, on the Apple GPU) plus
+alpha * cosine similarity (BAAI/bge-base-en-v1.5 through sentence-transformers, on the GPU when there is one) plus
 (1 - alpha) * BM25 (normalised by the best BM25 score of that query). Then names are followed: when one
 of the top hits is about a named result (Theorem F, Lemma 2.1, Construction A ...), in its heading or in
 the line that best matches the query, the section that defines that result in the same folder (a
@@ -432,14 +432,15 @@ def snippet(text: str, qt: list[str], width: int = 260) -> str:
 
 
 class Embedder:
-    """bge-base through sentence-transformers, on the Apple GPU (MPS) when there is one, else the CPU."""
+    """bge-base through sentence-transformers, on a CUDA or Apple (MPS) GPU when there is one, else the CPU."""
 
     def __init__(self, local_only: bool = True):
         import numpy as np
         import torch
         from sentence_transformers import SentenceTransformer
         self.np = np
-        self.device = "mps" if torch.backends.mps.is_available() else "cpu"
+        self.device = ("cuda" if torch.cuda.is_available() else
+                       "mps" if torch.backends.mps.is_available() else "cpu")
         self.m = SentenceTransformer(MODEL, device=self.device, cache_folder=str(MODEL_DIR),
                                      local_files_only=local_only)
         self.m.max_seq_length = 512
